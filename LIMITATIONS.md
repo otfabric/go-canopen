@@ -175,6 +175,16 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   in between (a read back) excludes it: the client ignores a download
   confirmation while an upload waits, and the upload's response comes
   after every confirmation the server sent before it.
+- **A repeated upload response can answer the next upload of the same
+  object.** So can a response to an upload: when the bus repeats an
+  upload request (the server answers it twice) and holds the second
+  response back past the start of the client's next upload of the same
+  object, that upload takes it as its own. It returns the value the
+  object had at the earlier request, also when its own request was lost
+  or not answered (a server in Stopped). CiA 301 has no sequence number
+  to tell the responses apart. An application that must know the server
+  answered now (a check that the node is stopped) reads an object it
+  reads for nothing else, or one whose value it has just changed.
 - SDO interpretations where CiA 301 leaves room (a new initiate abandons
   a running transfer, out-of-sequence block segments are ignored, short
   frames are zero-padded): listed in the `sdo` package documentation.

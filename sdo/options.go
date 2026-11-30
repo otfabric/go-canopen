@@ -157,6 +157,16 @@ func WithCOBIDs(clientToServer, serverToClient canopen.COBID) Option {
 // closed; [Server.SetEnabled] does not enable it again. Package node uses it for its SDO
 // server, which it replaces at every reset, together with
 // [Server.Fence] at the boot-up message.
+//
+// A stop command for node (or all nodes) disables the server the same
+// way, in the order the frames arrived, until [Server.SetEnabled](true):
+// a request received after it is not answered, however late the state
+// change that disables the server comes (CiA 301: no SDO in Stopped). A
+// stop received before the last SetEnabled(true) does not disable the
+// server, nor does one without a receive timestamp or with the time of
+// that call (on a clock that ticks coarsely), which cannot be ordered
+// against it: the state change then disables the server. The
+// application that refuses a stop enables the server again.
 func WithResetFence(node canopen.NodeID) ServerOption {
 	return serverOption(func(c *config) { c.resetNode = node })
 }

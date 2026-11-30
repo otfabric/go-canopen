@@ -545,6 +545,9 @@ CAN carries no sender: a frame carries only its COB-ID, which any node on the bu
 ```go
 type Server struct {
 
+	// orders SetEnabled and a stop command (WithResetFence)
+	// the last SetEnabled(true), under enMu
+
 	// Fence: requests received earlier (Unix ns) are ignored
 	// WithResetFence: a reset of the node was received
 
@@ -605,7 +608,7 @@ Fence makes the server ignore the requests the transport received before now (by
 func (s *Server) SetEnabled(on bool)
 ```
 
-SetEnabled enables (the default) or disables the server. A disabled server ignores requests and drops a transfer in progress without an abort, as a node in the NMT state stopped does.
+SetEnabled enables (the default) or disables the server. A disabled server ignores requests and drops a transfer in progress without an abort, as a node in the NMT state stopped does. With [WithResetFence](#func-withresetfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
 
 #### func (Server) Start
 
@@ -668,6 +671,8 @@ func WithResetFence(node canopen.NodeID) ServerOption
 ```
 
 WithResetFence makes the server of node node also receive the NMT commands (COB-ID 0) and disable itself at a reset node or reset communication addressed to node or to all nodes. The command and the requests reach the server in the order they arrived, so a request received after the command is never answered by this server: the node is resetting (Initialising) and answers again with the server it starts after the reset (CiA 301). The server stays disabled until it is closed; [Server.SetEnabled](#func-server-setenabled) does not enable it again. Package node uses it for its SDO server, which it replaces at every reset, together with [Server.Fence](#func-server-fence) at the boot-up message.
+
+A stop command for node (or all nodes) disables the server the same way, in the order the frames arrived, until [Server.SetEnabled](#func-server-setenabled)(true): a request received after it is not answered, however late the state change that disables the server comes (CiA 301: no SDO in Stopped). A stop received before the last SetEnabled(true) does not disable the server, nor does one without a receive timestamp or with the time of that call (on a clock that ticks coarsely), which cannot be ordered against it: the state change then disables the server. The application that refuses a stop enables the server again.
 
 ### type ServerStats
 

@@ -2,6 +2,13 @@
 
 Release notes with details are in [RELEASE.md](RELEASE.md).
 
+## v0.7.2 (2026-11-30)
+
+`node` and `sdo` server: an SDO request received after an NMT stop
+command is no longer answered; the server disables itself at the
+command, in frame order (`sdo.WithResetFence`), instead of at the state
+change that follows it.
+
 ## v0.7.1 (2026-11-30)
 
 `sdo` client: an initiate response of another kind than the request,

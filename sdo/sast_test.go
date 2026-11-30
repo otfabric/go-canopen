@@ -91,36 +91,42 @@ func TestResetCommandFrames(t *testing.T) {
 		copy(f.Data[:], data)
 		return f
 	}
-	rn, rc := byte(canopen.NMTResetNode), byte(canopen.NMTResetCommunication)
+	rn, rc, stop := byte(canopen.NMTResetNode), byte(canopen.NMTResetCommunication), byte(canopen.NMTStop)
 	tests := []struct {
 		name string
 		f    canbus.Frame
-		want bool
+		want canopen.NMTCommand
 	}{
-		{"reset node", mk(0, 2, rn, byte(testNode)), true},
-		{"reset communication, all", mk(0, 2, rc, 0), true},
-		{"reset other node", mk(0, 2, rn, 6), false},
-		{"start", mk(0, 2, byte(canopen.NMTStart), byte(testNode)), false},
-		{"1 byte", mk(0, 1, rn), false},
-		{"3 bytes", mk(0, 3, rn, byte(testNode)), false},
-		{"8 bytes", mk(0, 8, rn, byte(testNode)), false},
-		{"64 bytes FD", mk(canbus.FlagFD, 64, rn, byte(testNode)), false},
-		{"2 bytes FD", mk(canbus.FlagFD, 2, rn, byte(testNode)), false},
-		{"remote", mk(canbus.FlagRemote, 2, rn, byte(testNode)), false},
-		{"error", mk(canbus.FlagError, 2, rn, byte(testNode)), false},
-		{"extended", mk(canbus.FlagExtended, 2, rn, byte(testNode)), false},
-		{"node 0x80", mk(0, 2, rn, 0x80), false},
+		{"reset node", mk(0, 2, rn, byte(testNode)), canopen.NMTResetNode},
+		{"reset communication, all", mk(0, 2, rc, 0), canopen.NMTResetCommunication},
+		{"stop", mk(0, 2, stop, byte(testNode)), canopen.NMTStop},
+		{"stop, all", mk(0, 2, stop, 0), canopen.NMTStop},
+		{"reset other node", mk(0, 2, rn, 6), 0},
+		{"stop other node", mk(0, 2, stop, 6), 0},
+		{"start", mk(0, 2, byte(canopen.NMTStart), byte(testNode)), canopen.NMTStart},
+		{"1 byte", mk(0, 1, rn), 0},
+		{"3 bytes", mk(0, 3, rn, byte(testNode)), 0},
+		{"8 bytes", mk(0, 8, rn, byte(testNode)), 0},
+		{"64 bytes FD", mk(canbus.FlagFD, 64, rn, byte(testNode)), 0},
+		{"2 bytes FD", mk(canbus.FlagFD, 2, rn, byte(testNode)), 0},
+		{"remote", mk(canbus.FlagRemote, 2, rn, byte(testNode)), 0},
+		{"error", mk(canbus.FlagError, 2, rn, byte(testNode)), 0},
+		{"extended", mk(canbus.FlagExtended, 2, rn, byte(testNode)), 0},
+		{"node 0x80", mk(0, 2, rn, 0x80), 0},
+		{"stop node 0x80", mk(0, 2, stop, 0x80), 0},
 	}
 	for _, tt := range tests {
 		f := tt.f
-		if got := s.resetCommand(&f); got != tt.want {
-			t.Errorf("%s: fence %v, want %v", tt.name, got, tt.want)
+		if got := s.nmtCommand(&f); got != tt.want {
+			t.Errorf("%s: command %v, want %v", tt.name, got, tt.want)
 		}
 		// The NMT slave of a classical node must agree.
-		cmd, node, err := nmt.ParseCommand(&f)
-		slave := err == nil && (cmd == canopen.NMTResetNode || cmd == canopen.NMTResetCommunication) && (node == 0 || node == testNode)
+		var slave canopen.NMTCommand
+		if cmd, node, err := nmt.ParseCommand(&f); err == nil && (node == 0 || node == testNode) {
+			slave = cmd
+		}
 		if slave != tt.want {
-			t.Errorf("%s: NMT slave resets %v, want %v", tt.name, slave, tt.want)
+			t.Errorf("%s: NMT slave executes %v, want %v", tt.name, slave, tt.want)
 		}
 	}
 }

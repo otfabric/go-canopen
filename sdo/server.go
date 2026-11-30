@@ -68,6 +68,9 @@ type Server struct {
 	enabled atomic.Bool
 	st      serverStats
 
+	enMu      sync.Mutex // orders SetEnabled and a stop command (WithResetFence)
+	enabledAt time.Time  // the last SetEnabled(true), under enMu
+
 	mu       sync.Mutex
 	started  bool
 	since    atomic.Int64 // Fence: requests received earlier (Unix ns) are ignored
@@ -202,8 +205,33 @@ func (s *Server) Fence() { s.since.Store(time.Now().UnixNano()) }
 
 // SetEnabled enables (the default) or disables the server. A disabled
 // server ignores requests and drops a transfer in progress without an
-// abort, as a node in the NMT state stopped does.
-func (s *Server) SetEnabled(on bool) { s.enabled.Store(on) }
+// abort, as a node in the NMT state stopped does. With [WithResetFence],
+// a stop command received before SetEnabled(true) does not disable the
+// server again, however late the server gets to it.
+func (s *Server) SetEnabled(on bool) {
+	s.enMu.Lock()
+	defer s.enMu.Unlock()
+	if on {
+		s.enabledAt = time.Now()
+	}
+	s.enabled.Store(on)
+}
+
+// stopped disables the server for a stop command received at (its
+// receive timestamp), unless the server was enabled after it: the
+// command is stale, the state that enabled it followed the command. A
+// command with the time of the last SetEnabled(true) (a clock that
+// ticks coarsely) cannot be ordered and leaves the server to the state
+// change: a stale command must not disable a server enabled after it.
+func (s *Server) stopped(at time.Time) bool {
+	s.enMu.Lock()
+	defer s.enMu.Unlock()
+	if !at.After(s.enabledAt) {
+		return false
+	}
+	s.enabled.Store(false)
+	return true
+}
 
 // Enabled reports whether the server answers requests.
 func (s *Server) Enabled() bool { return s.enabled.Load() && !s.fenced.Load() }
@@ -297,12 +325,22 @@ func (s *Server) run(ctx context.Context) {
 			continue
 		}
 		if s.cfg.resetNode != 0 && cf.ID == canopen.FuncNMT && cf.Flags&canbus.FlagExtended == 0 {
-			if s.resetCommand(&cf) {
+			switch s.nmtCommand(&cf) {
+			case canopen.NMTResetNode, canopen.NMTResetCommunication:
 				// Sticky: SetEnabled does not undo it (a late state change
 				// from before the reset must not reopen the server).
 				s.fenced.Store(true)
 				s.enabled.Store(false)
 				m.reset()
+			case canopen.NMTStop:
+				// A frame without a receive timestamp cannot be ordered
+				// against SetEnabled: the state change disables the
+				// server.
+				if !cf.Timestamp.IsZero() && s.stopped(cf.Timestamp) {
+					m.reset()
+				}
+			case canopen.NMTStart, canopen.NMTEnterPreOperational:
+				// The state change enables the server (SetEnabled).
 			}
 			continue
 		}
@@ -328,16 +366,16 @@ func (s *Server) run(ctx context.Context) {
 	}
 }
 
-// resetCommand reports whether an NMT frame is a reset node or reset
-// communication for the server's node (WithResetFence). It accepts
-// exactly the frames the node's NMT slave executes (nmt.ParseCommand: a
-// classical 2-byte data frame; the SDO server runs on classical nodes
-// only): a frame the slave ignores must not fence the server, as no reset
-// and no boot-up would follow to open it again.
-func (s *Server) resetCommand(f *canbus.Frame) bool {
+// nmtCommand returns the NMT command of a frame for the server's node
+// (WithResetFence), 0 for any other frame. It accepts exactly the frames
+// the node's NMT slave executes (nmt.ParseCommand: a classical 2-byte
+// data frame; the SDO server runs on classical nodes only): a frame the
+// slave ignores must not fence the server, as no reset and no boot-up
+// would follow to open it again.
+func (s *Server) nmtCommand(f *canbus.Frame) canopen.NMTCommand {
 	cmd, node, err := nmt.ParseCommand(f)
-	if err != nil {
-		return false
+	if err != nil || node != 0 && node != s.cfg.resetNode {
+		return 0
 	}
-	return (cmd == canopen.NMTResetNode || cmd == canopen.NMTResetCommunication) && (node == 0 || node == s.cfg.resetNode)
+	return cmd
 }
