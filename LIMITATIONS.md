@@ -228,7 +228,13 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   ignores the requests it processes before that; unlike the SDO server,
   which goes by the receive timestamp of a request, it answers a request
   that arrived just before the boot-up message when it gets to it only
-  afterwards.
+  afterwards. It disables itself at an NMT stop command in frame order
+  as the SDO server does (`usdo.WithStopFence`, since v0.8.0), but it
+  is not fenced at an NMT reset command: a request that arrives right
+  after a reset command can still be answered, from the dictionary
+  before the reset, until the state change to Initialising disables the
+  server (the SDO server is fenced at the command,
+  `sdo.WithResetFence`).
 - **A node answers node guarding while it produces a heartbeat.** A node
   whose dictionary has 0x100C and 0x100D runs the guarding responder
   whatever 0x1017 holds, although CiA 301 has a device use one error

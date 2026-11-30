@@ -29,6 +29,8 @@ type config struct {
 	// authorize and events are WithAuthorizer and WithEvents (servers).
 	authorize Authorizer
 	events    func(Event)
+	// stopFence is WithStopFence (servers).
+	stopFence bool
 }
 
 func newConfig(opts []Option) config {
@@ -106,6 +108,23 @@ func WithMaxSize(n int) Option { return func(c *config) { c.maxSize = n } }
 // of a bulk transfer, which it reports in the t_proc field of its
 // initiate response (default 0).
 func WithProcessingTime(d time.Duration) Option { return func(c *config) { c.tproc = d } }
+
+// WithStopFence makes a [Server] also receive the NMT module control
+// commands (CAN-ID 0, classical or CAN FD, as the NMT slave of a CANopen
+// FD node accepts them) and disable itself at a stop command for its
+// node-ID or all nodes, in the order the command and the requests
+// arrived, until [Server.SetEnabled](true): a request received after it
+// is not answered and the transfers in progress are dropped without an
+// abort, however late the node's state change disables the server
+// (CiA 301 table 79: no SDO, and so no USDO, in Stopped). A stop received
+// before the last SetEnabled(true) does not disable the server, nor does
+// one without a receive timestamp or with the time of that call (on a
+// clock that ticks coarsely), which cannot be ordered against it: the
+// state change then disables the server. The application that refuses a
+// stop enables the server again. Package node uses it for the USDO
+// server of a CANopen FD node, as it uses sdo.WithResetFence for its SDO
+// server.
+func WithStopFence() Option { return func(c *config) { c.stopFence = true } }
 
 // WithTProcUnit sets the unit of the t_proc field (both sides; default
 // 100 µs). CiA's poster defines the field ("server's time for processing

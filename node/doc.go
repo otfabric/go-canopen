@@ -39,8 +39,9 @@
 // As CiA 301 table 79 requires: in Pre-operational the SDO server
 // answers and the PDOs are disabled; in Operational both run; in Stopped
 // only NMT and error control (heartbeat, node guarding) remain, the SDO
-// server ignores requests (from the stop command on, in the order the
-// frames arrived), and EMCY, SYNC and TIME messages are not sent
+// server (the USDO server of a CANopen FD node) ignores requests (from
+// the stop command on, in the order the frames arrived), and EMCY, SYNC
+// and TIME messages are not sent
 // (they are counted in [Stats].Suppressed; an error raised while stopped
 // is still recorded in 0x1001 and 0x1003).
 //
@@ -120,7 +121,8 @@
 // With [WithFD] the node is a CANopen FD device (CiA 1301): PDOs of up to
 // 64 bytes, SYNC, EMCY (20 bytes), boot-up and heartbeat in CAN FD
 // frames, and a USDO server (package usdo) in place of the SDO server,
-// which like it answers nothing before the node's boot-up message.
+// which like it answers nothing before the node's boot-up message and
+// nothing from an NMT stop command on (usdo.WithStopFence).
 // Node guarding is left out (CAN FD has no remote frames).
 //
 // # Program download

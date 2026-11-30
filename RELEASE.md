@@ -5,6 +5,57 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.8.0
+
+**Date:** 2026-12-01
+**Previous release:** v0.7.2
+
+### Fixed
+
+- `node` (CANopen FD), `usdo` server: a USDO request received after an
+  NMT stop command for the node is no longer answered. The USDO server
+  of a CANopen FD node followed the state change only, which the NMT
+  slave makes after it took the state: in between (a log handler, a
+  loaded host) the node reported Stopped and still answered USDO, as
+  the SDO server did before v0.7.2 (`TestNoUSDOAnswerAfterStopCommand`
+  fails without the change; the new e2e chaos test `TestMonkeyNodeUSDO`
+  failed in 4 of 30 seeds). The node now gives its USDO server
+  `usdo.WithStopFence`, with the rules of the SDO server's stop fence:
+  the server disables itself at a stop command for its node-ID or all
+  nodes, in the order the command and the requests arrived, until
+  `SetEnabled(true)`; a stop received before the last
+  `SetEnabled(true)` (a stale one), with its time, or without a receive
+  timestamp does not disable it. A stop the NMT Authorizer refuses
+  enables the USDO server again before the command handler runs (a
+  request received while the decision was pending is not answered).
+
+### Added
+
+- `usdo`: `WithStopFence` (server option, see above) and
+  `Server.Enabled`.
+
+### Documentation
+
+- LIMITATIONS.md: the USDO server is not fenced at an NMT reset command
+  (unlike the SDO server): a request right after a reset command can be
+  answered until the state change to Initialising disables the server.
+
+### Tests
+
+- e2e `TestHostileUSDOClient/session_flood_at_the_size_limit` no longer
+  fails when the responses to the flood take longer than 50 ms (the
+  race detector on CI, run 46476487358): the 16 accepted sessions then
+  time out (150 ms) before the test stopped reading, and their
+  `AbortTimeout` aborts, which the server must send, were taken for
+  unexpected responses. The test accepts one timeout abort per accepted
+  session, and only for it.
+- e2e `TestMonkeyNodeUSDO`: `TestMonkeyNodeSDO` for a CANopen FD node
+  and a USDO client (expedited, segmented and bulk transfers, stop,
+  pre-operational and reset commands through a chaos bridge), with a
+  slow log of the state change to Stopped. `make chaos` runs it.
+
+---
+
 ## v0.7.2
 
 **Date:** 2026-11-30

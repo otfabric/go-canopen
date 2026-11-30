@@ -278,7 +278,10 @@ func (n *Node) build(id canopen.NodeID) error {
 	popts := []pdo.Option{pdo.WithLogger(lg), pdo.WithErrorHandler(n.onPDOError)}
 	if n.cfg.fd {
 		popts = append(popts, pdo.WithFD(n.cfg.brs))
-		uopts := append([]usdo.Option{usdo.WithLogger(lg), usdo.WithBRS(n.cfg.brs)}, n.cfg.usdoOpts...)
+		// The stop fence: a request that arrives after an NMT stop
+		// command is not answered, however late the state change
+		// disables the server.
+		uopts := append([]usdo.Option{usdo.WithLogger(lg), usdo.WithBRS(n.cfg.brs), usdo.WithStopFence()}, n.cfg.usdoOpts...)
 		if n.usdoS, err = usdo.NewServer(n.bus, n.d, uopts...); err != nil {
 			return err
 		}

@@ -172,8 +172,10 @@ the parameter store with `WithStore`; the program download objects with
 `syncobj.WithFD`, `emcy.WithFD` with logical device, CiA specification
 and clock, `nmt.WithFD`) and replaces the SDO server by a `usdo.Server`:
 both would answer on 580h + node-ID. The USDO server is long-lived: it is
-enabled and disabled with the NMT state like the SDO server and follows
-the node-ID at resets (`SetNodeID`). The guarding responder is left out
+enabled and disabled with the NMT state like the SDO server, disables
+itself at an NMT stop command in frame order (`usdo.WithStopFence`, the
+stop part of `sdo.WithResetFence`) and follows the node-ID at resets
+(`SetNodeID`). The guarding responder is left out
 (CAN FD has no remote frames). `master.WithFD` does the same on the
 manager side and routes every procedure that accesses a node's
 dictionary through an internal access interface backed by the master's

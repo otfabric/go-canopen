@@ -162,7 +162,7 @@ Conventions shared by every package:
 | Type / function | Purpose |
 |-----------------|---------|
 | `NewClient(bus, node, opts...)` | `Upload`, `Download` (one server), `UploadMulti`, `DownloadMulti` (a group or all); per call `UseBulk`, `Expect`, `WithCallTimeout`, `WithDataType`; `WithMaxSize` (upload limit, default 1 MiB) |
-| `NewServer(bus, d, opts...)` | Serves a dictionary to every client; `SetEnabled`, `SetNodeID`, `Sessions`; `WithGroups`, `WithMaxSessions`, `WithMaxSize`, `WithProcessingTime`, `WithTProcUnit`; `WithAuthorizer` (`Authorizer`, `Request` with the claimed client node-ID), `WithEvents` (`Event`), which `NewClient` refuses |
+| `NewServer(bus, d, opts...)` | Serves a dictionary to every client; `SetEnabled`, `Enabled`, `SetNodeID`, `Sessions`; `WithGroups`, `WithMaxSessions`, `WithMaxSize`, `WithProcessingTime`, `WithTProcUnit`; `WithStopFence` (no answer from an NMT stop command on, in frame order, used by `node`; since v0.8.0); `WithAuthorizer` (`Authorizer`, `Request` with the claimed client node-ID), `WithEvents` (`Event`), which `NewClient` refuses |
 | `AbortCode`, `AbortError`, `FromSDO` | One-byte USDO aborts and their SDO equivalents |
 | `Message`, `Decode`, `Frame`, `Command`, `Address` | The protocol |
 

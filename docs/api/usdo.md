@@ -696,6 +696,14 @@ func WithProcessingTime(d time.Duration) Option
 
 WithProcessingTime sets the time a [Server](#type-server) needs between two segments of a bulk transfer, which it reports in the t\_proc field of its initiate response (default 0).
 
+#### func WithStopFence
+
+```go
+func WithStopFence() Option
+```
+
+WithStopFence makes a [Server](#type-server) also receive the NMT module control commands (CAN-ID 0, classical or CAN FD, as the NMT slave of a CANopen FD node accepts them) and disable itself at a stop command for its node-ID or all nodes, in the order the command and the requests arrived, until [Server.SetEnabled](#func-server-setenabled)(true): a request received after it is not answered and the transfers in progress are dropped without an abort, however late the node's state change disables the server (CiA 301 table 79: no SDO, and so no USDO, in Stopped). A stop received before the last SetEnabled(true) does not disable the server, nor does one without a receive timestamp or with the time of that call (on a clock that ticks coarsely), which cannot be ordered against it: the state change then disables the server. The application that refuses a stop enables the server again. Package node uses it for the USDO server of a CANopen FD node, as it uses sdo.WithResetFence for its SDO server.
+
 #### func WithTProcUnit
 
 ```go
@@ -756,6 +764,9 @@ Result is the outcome of a transfer with one server of a transfer to several.
 ```go
 type Server struct {
 
+	// orders SetEnabled and a stop command (WithStopFence)
+	// the last SetEnabled(true), under enMu
+
 	// sessions are only used by the service goroutine (or a test calling
 	// handle).
 
@@ -777,7 +788,7 @@ The hooks and watchers of the dictionary run on the server's goroutine: while on
 func NewServer(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Server, error)
 ```
 
-NewServer returns a USDO server for d. It does not receive until [Server.Start](#func-server-start). Options: [WithLogger](#func-withlogger), [WithTimeout](#func-withtimeout), [WithBRS](#func-withbrs), [WithNodeID](#func-withnodeid), [WithGroups](#func-withgroups), [WithMaxSessions](#func-withmaxsessions), [WithMaxSize](#func-withmaxsize), [WithProcessingTime](#func-withprocessingtime), [WithTProcUnit](#func-withtprocunit).
+NewServer returns a USDO server for d. It does not receive until [Server.Start](#func-server-start). Options: [WithLogger](#func-withlogger), [WithTimeout](#func-withtimeout), [WithBRS](#func-withbrs), [WithNodeID](#func-withnodeid), [WithGroups](#func-withgroups), [WithMaxSessions](#func-withmaxsessions), [WithMaxSize](#func-withmaxsize), [WithProcessingTime](#func-withprocessingtime), [WithTProcUnit](#func-withtprocunit), [WithAuthorizer](#func-withauthorizer), [WithEvents](#func-withevents), [WithStopFence](#func-withstopfence).
 
 #### func (Server) Close
 
@@ -786,6 +797,14 @@ func (s *Server) Close() error
 ```
 
 Close stops the server and waits for its goroutine. It is safe to call more than once and from several goroutines: every call returns only when the goroutine has ended, that is, when a dictionary hook the server was running has returned. Called from such a hook it does not wait for that goroutine, which ends when the hook returns.
+
+#### func (Server) Enabled
+
+```go
+func (s *Server) Enabled() bool
+```
+
+Enabled reports whether the server answers requests.
 
 #### func (Server) NodeID
 
@@ -809,7 +828,7 @@ Sessions returns the number of transfers in progress.
 func (s *Server) SetEnabled(on bool)
 ```
 
-SetEnabled enables or disables the server (the node disables it while NMT stopped). A disabled server ignores requests and drops its transfers.
+SetEnabled enables or disables the server (the node disables it while NMT stopped). A disabled server ignores requests and drops its transfers. With [WithStopFence](#func-withstopfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
 
 #### func (Server) SetNodeID
 
