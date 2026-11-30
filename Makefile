@@ -90,8 +90,16 @@ vcan-setup: ## Create vcan0 and vcan1 (Linux, sudo)
 	@for i in vcan0 vcan1; do ip link show $$i >/dev/null 2>&1 || sudo ip link add $$i type vcan; sudo ip link set $$i mtu 72 up; done
 
 CHAOS_ITERATIONS ?= 200
-chaos: ## Run the chaos-monkey suites with CHAOS_ITERATIONS seeds each
-	@CANOPEN_CHAOS_ITERATIONS=$(CHAOS_ITERATIONS) go test -count=1 -timeout=60m -run Monkey -v ./... | grep -E '^(---|ok|FAIL|PASS)'
+# The seeds of the lss monkey tests run in parallel: they wait on Fastscan
+# listening windows, not on the CPU, so more of them than CPUs run at once.
+# pipefail: the exit status is that of go test, not of the filter (a
+# failing or timed-out suite failed the target, and so the nightly job).
+# The whole output is kept in bin/chaos.log.
+chaos: SHELL := /bin/bash
+chaos: ## Run the chaos-monkey suites with CHAOS_ITERATIONS seeds each (output in bin/chaos.log)
+	@mkdir -p $(BIN_DIR)
+	@set -o pipefail; CANOPEN_CHAOS_ITERATIONS=$(CHAOS_ITERATIONS) go test -count=1 -timeout=60m -parallel=8 -run Monkey -v ./... 2>&1 \
+		| tee $(BIN_DIR)/chaos.log | grep -E '^(---|ok|FAIL|PASS|panic:)|^[[:space:]]+--- FAIL'
 
 e2e: ## Run the end-to-end suite (on Linux with vcan0 also over SocketCAN)
 	@go test -count=1 -race ./e2e

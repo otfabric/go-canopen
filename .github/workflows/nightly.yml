@@ -36,3 +36,10 @@ jobs:
           go-version-file: go.mod
       - name: Chaos monkey
         run: make chaos CHAOS_ITERATIONS=${{ inputs.iterations || '500' }}
+      - name: Upload the chaos log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-log-${{ matrix.arch }}
+          path: bin/chaos.log
+          if-no-files-found: warn

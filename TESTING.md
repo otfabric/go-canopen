@@ -10,8 +10,8 @@
 | Wireshark CANopen dissector oracle (`dissect`) | any OS with tshark | `make test`; CI's vcan jobs install tshark and set `CANOPEN_REQUIRE_TSHARK=1` |
 | python canopen EDS cross-check (`eds`) | any OS with python canopen | `EDS_PYCANOPEN=/path/to/python make test`; skipped (with a message) without it; not run in CI |
 | End-to-end plant | any OS (virtual bus); Linux with vcan0 also SocketCAN | `make e2e` |
-| Chaos monkey | any OS | `make chaos CHAOS_ITERATIONS=200`; CI: 20 seeds on every pull request; the Nightly chaos workflow: 500 seeds on amd64 and arm64 |
-| Fuzzing | any OS | `make fuzz FUZZTIME=30s` (CI: 10 s per target); the targets are found automatically (`go test -list '^Fuzz'`) |
+| Chaos monkey | any OS | `make chaos CHAOS_ITERATIONS=200` (the whole output in `bin/chaos.log`; the target fails when a suite fails or times out); CI: 20 seeds on every pull request; the Nightly chaos workflow: 500 seeds on amd64 and arm64; both upload `bin/chaos.log` when they fail |
+| Fuzzing | any OS | `make fuzz FUZZTIME=30s` (CI: 10 s per target, on Go 1.27: the fuzz coordinator of Go 1.26 can report its own `-fuzztime` deadline as a failure, "context deadline exceeded", go.dev/issue/75804); the targets are found automatically (`go test -list '^Fuzz'`) |
 | Coverage gate (90 %) | any OS; CI measures it on Linux with vcan | `make coverage-check` |
 | Per-package floor (90 %) | as above | `make coverage-pkg-check` |
 | Golden code generation | any OS | `make generate-check` |
@@ -103,7 +103,11 @@ corrupt) sits between peers:
   (never another, never one twice), configured, the boot-up retried while
   it fails cleanly.
 - `lss`: `TestMonkeyAssignAll`, `TestMonkeyFastscanList`: AssignAll never
-  gives a node-ID twice, Fastscan never invents a device.
+  gives a node-ID twice, Fastscan never invents a device. Their seeds run
+  in parallel (`make chaos` passes `-parallel=8`): a seed waits on Fastscan
+  listening windows (silence is "no"), about 9 s and 4 s per seed, and
+  500 seeds of each one after the other took more than the 60 minutes of
+  `make chaos`.
 - `usdo`: `TestChaos`, `TestChaosCorrupt` through a CAN FD chaos bridge
   (`internal/testbus.Chaos` with `virtual.WithFD()`): a transfer completes
   with the right data or fails with an abort or a timeout. The one
