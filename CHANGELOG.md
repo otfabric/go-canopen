@@ -2,6 +2,13 @@
 
 Release notes with details are in [RELEASE.md](RELEASE.md).
 
+## v0.7.1 (2026-11-30)
+
+`sdo` client: an initiate response of another kind than the request,
+for the same object, is ignored as stale instead of failing the
+transfer, so that a repeated download confirmation can no longer confirm
+the next download of the object.
+
 ## v0.7.0 (2026-11-30)
 
 Policy 1.7: decision points and their facts. `sdo`, `usdo`, `nmt` and

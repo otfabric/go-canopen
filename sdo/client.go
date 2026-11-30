@@ -458,7 +458,12 @@ func (x *xfer) remoteAbort(f frame) error {
 // with the request's multiplexer, an abort included (CiA 301); an abort
 // for another object answers a stale message, such as a repeated or late
 // segment of an earlier transfer that reached the server after that
-// transfer ended, and must not end this one.
+// transfer ended, and must not end this one. So is an initiate response
+// for this object of another kind than the request's (a download's
+// confirmation while an upload waits): it answers an earlier initiate,
+// such as a repeated request, and is ignored. Taking it as a protocol
+// error would end this transfer and leave the stale responses behind it
+// for the next one, where a confirmation like it is taken as the answer.
 func (x *xfer) recvInitiate(scs ...byte) (frame, error) {
 	for {
 		f, err := x.l.recv(x.ctx, time.Until(x.deadline))
@@ -477,8 +482,23 @@ func (x *xfer) recvInitiate(scs ...byte) (frame, error) {
 				return f, nil
 			}
 		}
+		if initiateResponse(f.cs()) {
+			x.c.st.ignored.Add(1)
+			continue
+		}
 		return f, protoErr(canopen.AbortCommand)
 	}
+}
+
+// initiateResponse reports whether cs is the specifier of a server's
+// response to an initiate request: initiate upload or download, block
+// upload or download.
+func initiateResponse(cs byte) bool {
+	switch cs {
+	case scsInitiateUpload, scsInitiateDownload, scsBlockUpload, scsBlockDownload:
+		return true
+	}
+	return false
 }
 
 // upload runs an expedited or segmented upload.

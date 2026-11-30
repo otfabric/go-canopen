@@ -3,12 +3,15 @@
 package master_test
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +35,19 @@ func iterations(def int) int {
 		return n
 	}
 	return def
+}
+
+// monkeySeeds returns the source of the seeds of a monkey test:
+// CANOPEN_CHAOS_SEED replays a run, otherwise the time. The base seed is
+// logged; each sub-test's name carries its own seed.
+func monkeySeeds(t *testing.T) *rand.Rand {
+	t.Helper()
+	base := time.Now().UnixNano()
+	if s, err := strconv.ParseInt(os.Getenv("CANOPEN_CHAOS_SEED"), 0, 64); err == nil {
+		base = s
+	}
+	t.Logf("base seed %d (CANOPEN_CHAOS_SEED=%d replays)", base, base)
+	return rand.New(rand.NewSource(base))
 }
 
 // physicalFaults returns a fault mix a CAN bus can produce for the
@@ -79,7 +95,7 @@ func retry(t *testing.T, what string, n int, f func() error) {
 // while the node is not operational, and that everything shuts down
 // without leaking goroutines.
 func TestMonkeyMasterNode(t *testing.T) {
-	seeds := rand.New(rand.NewSource(time.Now().UnixNano()))
+	seeds := monkeySeeds(t)
 	for i := 0; i < iterations(5); i++ {
 		cfg := physicalFaults(seeds)
 		t.Run(fmt.Sprintf("seed%d", cfg.Seed), func(t *testing.T) {
@@ -258,4 +274,107 @@ func nmtUntil(t *testing.T, r *rig, n *node.Node, cmd canopen.NMTCommand, st can
 		}
 	}
 	t.Fatalf("node never reached %s", st)
+}
+
+// TestStaleDownloadConfirmation is the sequence behind a failure of
+// TestMonkeyMasterNode (seed 2534858918455389518: "write e1cc6be8
+// succeeded, node has 24f69a77"). A duplicated request makes the node
+// confirm a write twice, and a duplicated, delayed confirmation leaves
+// two stale confirmations behind the first: they reach the client while
+// it reads the object back. The read must wait them out for its own
+// response; when it took the first as a protocol error instead, the
+// second confirmed the next write, whose request was lost, and the
+// write succeeded with the node still holding the value before it.
+func TestStaleDownloadConfirmation(t *testing.T) {
+	nettest.CheckLeaks(t)
+	const v1, v2 uint32 = 0x24f69a77, 0xe1cc6be8
+	isParam := func(f *canbus.Frame) bool {
+		return f.Len == 8 && binary.LittleEndian.Uint16(f.Data[1:]) == nettest.IdxParam && f.Data[3] == 0
+	}
+	var dropped atomic.Bool
+	var wrote bool // the link's goroutine to the client only
+	var confirmation canbus.Frame
+	a, b := scriptedLink(t,
+		func(f *canbus.Frame) bool { // client to node: lose the first request of v2
+			if f.ID == 0x605 && isParam(f) && f.Data[0] == 0x23 && binary.LittleEndian.Uint32(f.Data[4:]) == v2 && dropped.CompareAndSwap(false, true) {
+				return false
+			}
+			return true
+		},
+		func(f *canbus.Frame, send func(*canbus.Frame)) { // node to client
+			switch {
+			case f.ID == 0x585 && isParam(f) && f.Data[0] == 0x60 && !wrote:
+				wrote, confirmation = true, *f
+			case f.ID == 0x585 && isParam(f) && f.Data[0]&0xE0 == 0x40 && wrote:
+				// The upload response, behind two stale confirmations
+				// of the write, the second one late.
+				send(&confirmation)
+				time.Sleep(20 * time.Millisecond)
+				send(&confirmation)
+				wrote = false
+			}
+			send(f)
+		})
+	r := newRigOn(t, []*canbus.Bus{a}, master.WithSDOOptions(sdo.WithTimeout(60*time.Millisecond), sdo.WithRetries(3)))
+	d := nettest.Dict(t, 5, nil)
+	startNode(t, b, d)
+	c, err := r.m.SDO(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := nettest.Ctx(t)
+	if err := c.WriteUint32(ctx, nettest.IdxParam, 0, v1); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ReadUint(ctx, nettest.IdxParam, 0)
+	if err != nil || got != uint64(v1) {
+		t.Fatalf("read %#x, %v; want %#x: the stale confirmations must be ignored", got, err, v1)
+	}
+	err = c.WriteUint32(ctx, nettest.IdxParam, 0, v2)
+	if v, _ := d.GetUint(nettest.IdxParam, 0); err == nil && v != uint64(v2) {
+		t.Fatalf("write %#x succeeded, node has %#x", v2, v)
+	}
+	if err != nil || !dropped.Load() {
+		t.Fatalf("write: %v (request lost: %v)", err, dropped.Load())
+	}
+}
+
+// scriptedLink joins a client-side and a node-side bus: toNode decides
+// whether a frame of the client side passes, toClient forwards (or holds
+// back, or adds to) a frame of the node side with send. Each direction
+// keeps its order, as a CAN bus does for each sender.
+func scriptedLink(t *testing.T, toNode func(*canbus.Frame) bool, toClient func(f *canbus.Frame, send func(*canbus.Frame))) (client, node *canbus.Bus) {
+	t.Helper()
+	ca, na := testbus.Pair(t)
+	cb, nb := testbus.Pair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	forward := func(from, to *canbus.Bus, handle func(f *canbus.Frame, send func(*canbus.Frame))) {
+		sub, err := from.Subscribe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() {
+			defer func() { _ = sub.Close() }()
+			for {
+				f, err := sub.Receive(ctx)
+				if err != nil {
+					return
+				}
+				handle(&f, func(g *canbus.Frame) {
+					out := *g
+					out.Timestamp = time.Time{}
+					_ = to.Send(ctx, &out)
+				})
+			}
+		})
+	}
+	forward(na, nb, func(f *canbus.Frame, send func(*canbus.Frame)) {
+		if toNode(f) {
+			send(f)
+		}
+	})
+	forward(nb, na, toClient)
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	return ca, cb
 }

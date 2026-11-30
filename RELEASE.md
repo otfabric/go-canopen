@@ -5,6 +5,29 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.7.1
+
+**Date:** 2026-11-30
+**Previous release:** v0.7.0
+
+### Fixed
+
+- `sdo` client: an initiate response for the transfer's object of
+  another kind than the request (the confirmation of a download while an
+  upload waits, an upload response while a download waits, a block
+  response to a plain request and the reverse) is ignored as stale, like
+  a response for another object. Before, it ended the transfer with
+  `canopen.ErrProtocol` (abort 0x05040001) and left the stale responses
+  behind it for the next transfer: on a link that repeats and delays
+  frames, a repeated download confirmation could confirm the next
+  download of the same object although its request was lost, and the
+  download succeeded with the server still holding the value before it
+  (found by the master chaos test, `TestStaleDownloadConfirmation`). A
+  server that answers with an initiate response of the wrong kind is now
+  a timeout instead of a protocol error.
+
+---
+
 ## v0.7.0
 
 **Date:** 2026-11-30

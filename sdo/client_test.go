@@ -37,7 +37,10 @@ func TestClientProtocolErrors(t *testing.T) {
 		code    canopen.AbortCode
 	}
 	cases := []tc{
-		{name: "upload wrong specifier", upload: true, respond: func(frame) []frame { return []frame{initResp(0x60, 0)} },
+		// A specifier that is no initiate response (a segment's): an
+		// initiate response of another kind is stale and ignored
+		// (TestClientStaleInitiateResponse).
+		{name: "upload wrong specifier", upload: true, respond: func(frame) []frame { return []frame{initResp(0x20, 0)} },
 			code: canopen.AbortCommand},
 		{name: "upload segment toggle", upload: true, respond: func(r frame) []frame {
 			if r[0] == 0x40 {
@@ -69,7 +72,7 @@ func TestClientProtocolErrors(t *testing.T) {
 			}
 			return []frame{seg(r[0] & 0x10)}
 		}, code: canopen.AbortOutOfMemory},
-		{name: "download wrong specifier", data: []byte{1}, respond: func(frame) []frame { return []frame{initResp(0x41, 0)} },
+		{name: "download wrong specifier", data: []byte{1}, respond: func(frame) []frame { return []frame{initResp(0x00, 0)} },
 			code: canopen.AbortCommand},
 		{name: "download segment toggle", data: pattern(10), respond: func(r frame) []frame {
 			if r[0] == 0x21 {
@@ -128,7 +131,7 @@ func TestClientProtocolErrors(t *testing.T) {
 			return nil
 		}, code: canopen.AbortCommand},
 		{name: "block upload wrong specifier", mode: BlockAlways, upload: true, respond: func(frame) []frame {
-			return []frame{initResp(0x60, 0)}
+			return []frame{initResp(0xE0, 0)}
 		}, code: canopen.AbortCommand},
 		{name: "block upload wrong sub-command", mode: BlockAlways, upload: true, respond: func(frame) []frame {
 			return []frame{initResp(0xC1, 0)}
@@ -248,6 +251,82 @@ func TestClientLenient(t *testing.T) {
 	errors.As(r.err, &ae)
 	if ae.Index != idxDomain || ae.SubIndex != 0 {
 		t.Errorf("abort for %04X:%02X", ae.Index, ae.SubIndex)
+	}
+}
+
+// TestClientStaleInitiateResponse checks that an initiate response for
+// the transfer's object but of another kind than its request (a
+// download's confirmation while an upload waits, an upload response while
+// a download waits, a block response to a plain request and the reverse)
+// is ignored as stale, and the transfer completes with its own response.
+// A server sends one for an earlier request, such as a repeated one; a
+// client that ended the transfer on it as a protocol error left the
+// stale responses behind it to the next transfer, which could take a
+// stale download confirmation as its own (TestStaleDownloadConfirmation
+// in master).
+func TestClientStaleInitiateResponse(t *testing.T) {
+	checkLeaks(t)
+	var (
+		download      = muxFrame(0x60, idxDomain, 0, 0)
+		upload        = muxFrame(0x43, idxDomain, 0, 0x2a)
+		blockDownload = muxFrame(0xA4, idxDomain, 0, 127)
+		blockUpload   = muxFrame(0xC6, idxDomain, 0, 4)
+		answer        = muxFrame(0x4F, idxDomain, 0, 0x42)
+	)
+	for _, tc := range []struct {
+		name    string
+		mode    BlockMode
+		upload  bool
+		data    []byte
+		stale   []frame
+		respond func(r frame) []frame
+	}{
+		{name: "upload", upload: true, stale: []frame{download, blockDownload, blockUpload},
+			respond: func(frame) []frame { return []frame{answer} }},
+		{name: "expedited download", data: []byte{1}, stale: []frame{upload, blockDownload, blockUpload},
+			respond: func(frame) []frame { return []frame{download} }},
+		{name: "block upload", mode: BlockAlways, upload: true, stale: []frame{download, blockDownload},
+			respond: func(frame) []frame { return []frame{answer} }}, // protocol switch
+		{name: "block download", mode: BlockAlways, data: pattern(10), stale: []frame{download, upload, blockUpload},
+			respond: func(r frame) []frame {
+				switch {
+				case r[0]&0xE3 == 0xC2: // initiate
+					return []frame{blockDownload}
+				case r[0]&0xE3 == 0xC1: // end
+					return []frame{{0xA1}}
+				case r[0]&0x80 != 0: // last segment
+					return []frame{{0xA2, 2, 127}}
+				}
+				return nil
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := true
+			cl, _ := scriptedClient(t, func(r frame) []frame {
+				if !first {
+					return tc.respond(r)
+				}
+				first = false
+				return append(append([]frame(nil), tc.stale...), tc.respond(r)...)
+			}, WithBlockMode(tc.mode), WithTimeout(time.Second))
+			ctx := ctxT(t)
+			var err error
+			var got []byte
+			if tc.upload {
+				got, err = cl.Upload(ctx, idxDomain, 0)
+			} else {
+				err = cl.Download(ctx, idxDomain, 0, tc.data)
+			}
+			if err != nil {
+				t.Fatalf("%v after the stale responses % X", err, tc.stale)
+			}
+			if tc.upload && (len(got) != 1 || got[0] != 0x42) {
+				t.Fatalf("upload = % X", got)
+			}
+			if st := cl.Stats(); st.Ignored != uint64(len(tc.stale)) || st.AbortsSent != 0 || st.Failed != 0 {
+				t.Errorf("stats %+v, want %d ignored, no abort, no failure", st, len(tc.stale))
+			}
+		})
 	}
 }
 
