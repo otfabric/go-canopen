@@ -453,19 +453,24 @@ func TestStateSourceDoesNotReturnNormally(t *testing.T) {
 }
 
 // heldBus sends the first frame, then holds every send until its context
-// ends; it reports the first send it holds.
+// ends; it reports the first send it holds, and when that send returns
+// (left, when not nil).
 type heldBus struct {
 	*canbus.Bus
 	sent    atomic.Int32
 	entered chan struct{}
+	left    chan struct{}
 }
 
 func (h *heldBus) Send(ctx context.Context, f *canbus.Frame) error {
-	switch h.sent.Add(1) {
+	switch n := h.sent.Add(1); n {
 	case 1:
 		return h.Bus.Send(ctx, f)
 	case 2:
 		close(h.entered)
+		if h.left != nil {
+			defer close(h.left)
+		}
 	}
 	<-ctx.Done()
 	return ctx.Err()
@@ -477,7 +482,7 @@ func (h *heldBus) Send(ctx context.Context, f *canbus.Frame) error {
 func TestCloseEndsBootUpSend(t *testing.T) {
 	a, b := testbus.Pair(t)
 	sub := subscribe(t, b)
-	bus := &heldBus{Bus: a, entered: make(chan struct{})}
+	bus := &heldBus{Bus: a, entered: make(chan struct{}), left: make(chan struct{})}
 	s, err := NewSlave(bus, 5)
 	if err != nil {
 		t.Fatal(err)
@@ -491,13 +496,21 @@ func TestCloseEndsBootUpSend(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Close waits for the reset, which ends after its boot-up send; the
+	// Reset call returns to its goroutine just after (not synchronised
+	// with Close, so not checked at Close's return).
+	select {
+	case <-bus.left:
+	default:
+		t.Error("Close returned before the reset in progress")
+	}
 	select {
 	case err := <-reset:
 		if !errors.Is(err, canopen.ErrClosed) {
 			t.Errorf("Reset whose boot-up message was being sent at Close = %v, want ErrClosed", err)
 		}
-	default:
-		t.Error("Close returned before the reset in progress")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reset did not return")
 	}
 	if st := s.State(); st != canopen.StateInitialising {
 		t.Errorf("state %s, want Initialising", st)
