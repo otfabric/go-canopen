@@ -5,6 +5,38 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.7.2
+
+**Date:** 2026-11-30
+**Previous release:** v0.7.1
+
+### Fixed
+
+- `node`, `sdo` server: an SDO request received after an NMT stop
+  command for the node is no longer answered. The SDO server followed
+  the state change only, which the NMT slave makes after it took the
+  state: in between (a log handler, a loaded host) the node reported
+  Stopped and still answered SDO (found by the e2e chaos test,
+  `TestMonkeyNodeSDO`, nightly and on a loaded host). With
+  `sdo.WithResetFence`, which `node` uses, the server now disables
+  itself at a stop command for its node or all nodes, in the order the
+  command and the requests arrived, until `SetEnabled(true)`; a stop
+  received before the last `SetEnabled(true)` (a stale one) or without
+  a receive timestamp does not disable it. A stop the NMT Authorizer
+  refuses enables the server again (a request received while the
+  decision was pending is not answered), as a refused reset renews it.
+
+### Documentation
+
+- LIMITATIONS.md: a repeated upload response held back by the link can
+  answer the next upload of the same object (CiA 301 has no sequence
+  number), the counterpart of the download confirmation case of
+  v0.7.1. The e2e chaos test checks a stopped node with an object no
+  other operation reads, set to a new value at every stop, so that a
+  response the node did not send now cannot pass for one it did.
+
+---
+
 ## v0.7.1
 
 **Date:** 2026-11-30

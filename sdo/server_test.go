@@ -4,12 +4,14 @@ package sdo
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/otfabric/go-canbus"
+	"github.com/otfabric/go-canbus/virtual"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/od"
@@ -255,6 +257,122 @@ func TestServerResetFence(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if !s2.Enabled() {
 		t.Fatal("disabled without WithResetFence")
+	}
+}
+
+// TestServerStopFence: with WithResetFence the server also disables
+// itself at a stop command for its node (or all nodes), in the order the
+// command and the requests arrived: a request after the command is not
+// answered, whenever the node's state change gets to disable the server.
+// A SetEnabled(true) after the command (the node entered another state)
+// enables it again, and a stop command received before that
+// SetEnabled(true) but handled after it does not disable it again.
+func TestServerStopFence(t *testing.T) {
+	a, b := testbus.Pair(t)
+	s := startServer(t, b, testDict(t), WithResetFence(testNode))
+	p := newPeer(t, a, canopen.NewCOBID(0x585), canopen.NewCOBID(0x605))
+	nmtFrame := func(data ...byte) {
+		t.Helper()
+		f, err := canbus.NewStandard(canopen.FuncNMT, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Send(ctxT(t), &f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upload := func() bool {
+		t.Helper()
+		p.send(muxFrame(0x40, 0x1000, 0, 0))
+		_, ok := p.tryRecv(100 * time.Millisecond)
+		return ok
+	}
+	nmtFrame(byte(canopen.NMTStop), byte(testNode+1)) // another node
+	if !upload() || !s.Enabled() {
+		t.Fatal("disabled by a stop of another node")
+	}
+	nmtFrame(byte(canopen.NMTStop), byte(testNode))
+	if upload() || s.Enabled() {
+		t.Fatal("answered after a stop of its node")
+	}
+	s.SetEnabled(true) // the node entered Pre-operational after the stop
+	if !upload() || !s.Enabled() {
+		t.Fatal("not enabled again")
+	}
+	nextTick() // a stop at the time of SetEnabled(true) cannot be ordered
+	nmtFrame(byte(canopen.NMTStop), 0)
+	if upload() || s.Enabled() {
+		t.Fatal("answered after a stop of all nodes")
+	}
+	// A stop received before the last SetEnabled(true) is stale.
+	before := time.Now()
+	s.SetEnabled(true)
+	if s.stopped(before) || !s.Enabled() {
+		t.Fatal("disabled by a stop received before SetEnabled(true)")
+	}
+	if !s.stopped(time.Now().Add(time.Millisecond)) || s.Enabled() {
+		t.Fatal("not disabled by a stop received after SetEnabled(true)")
+	}
+	// A stop with the time of SetEnabled(true) cannot be ordered.
+	s.SetEnabled(true)
+	s.enMu.Lock()
+	at := s.enabledAt
+	s.enMu.Unlock()
+	if s.stopped(at) || !s.Enabled() {
+		t.Fatal("disabled by a stop with the time of SetEnabled(true)")
+	}
+}
+
+// nextTick waits until the clock moved on: on a clock that ticks
+// coarsely (Windows), frames sent at once carry the time of a call made
+// just before.
+func nextTick() {
+	t0 := time.Now()
+	for !time.Now().After(t0) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(time.Millisecond)
+}
+
+// noStamp is a transport whose frames carry no receive timestamp.
+type noStamp struct{ canbus.Transport }
+
+func (n noStamp) Receive(ctx context.Context, f *canbus.Frame) error {
+	err := n.Transport.Receive(ctx, f)
+	f.Timestamp = time.Time{}
+	return err
+}
+
+// TestServerStopFenceNoTimestamp: a stop command without a receive
+// timestamp cannot be ordered against SetEnabled, so it leaves the server
+// to the node's state change (a late, stale command must not disable a
+// server enabled after it).
+func TestServerStopFenceNoTimestamp(t *testing.T) {
+	vb := virtual.New(virtual.Config{Name: "sdo-nostamp"})
+	t.Cleanup(func() { _ = vb.Close() })
+	port := func(wrap func(canbus.Transport) canbus.Transport) *canbus.Bus {
+		p, err := vb.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := canbus.NewBus(wrap(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		return b
+	}
+	a := port(func(p canbus.Transport) canbus.Transport { return p })
+	b := port(func(p canbus.Transport) canbus.Transport { return noStamp{p} })
+	s := startServer(t, b, testDict(t), WithResetFence(testNode))
+	p := newPeer(t, a, canopen.NewCOBID(0x585), canopen.NewCOBID(0x605))
+	f, _ := canbus.NewStandard(canopen.FuncNMT, []byte{byte(canopen.NMTStop), byte(testNode)})
+	if err := a.Send(ctxT(t), &f); err != nil {
+		t.Fatal(err)
+	}
+	p.send(muxFrame(0x40, 0x1000, 0, 0))
+	if _, ok := p.tryRecv(100 * time.Millisecond); !ok || !s.Enabled() {
+		t.Fatal("a stop without timestamp disabled the server")
 	}
 }
 

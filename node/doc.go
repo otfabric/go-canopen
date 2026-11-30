@@ -39,7 +39,8 @@
 // As CiA 301 table 79 requires: in Pre-operational the SDO server
 // answers and the PDOs are disabled; in Operational both run; in Stopped
 // only NMT and error control (heartbeat, node guarding) remain, the SDO
-// server ignores requests, and EMCY, SYNC and TIME messages are not sent
+// server ignores requests (from the stop command on, in the order the
+// frames arrived), and EMCY, SYNC and TIME messages are not sent
 // (they are counted in [Stats].Suppressed; an error raised while stopped
 // is still recorded in 0x1001 and 0x1003).
 //

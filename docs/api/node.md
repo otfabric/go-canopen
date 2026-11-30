@@ -28,7 +28,7 @@ The services follow writes of their objects while they run (an SDO write of 0x10
 
 #### NMT states {#hdr-NMT_states}
 
-As CiA 301 table 79 requires: in Pre-operational the SDO server answers and the PDOs are disabled; in Operational both run; in Stopped only NMT and error control (heartbeat, node guarding) remain, the SDO server ignores requests, and EMCY, SYNC and TIME messages are not sent (they are counted in [Stats](#type-stats).Suppressed; an error raised while stopped is still recorded in 0x1001 and 0x1003).
+As CiA 301 table 79 requires: in Pre-operational the SDO server answers and the PDOs are disabled; in Operational both run; in Stopped only NMT and error control (heartbeat, node guarding) remain, the SDO server ignores requests (from the stop command on, in the order the frames arrived), and EMCY, SYNC and TIME messages are not sent (they are counted in [Stats](#type-stats).Suppressed; an error raised while stopped is still recorded in 0x1001 and 0x1003).
 
 #### Resets {#hdr-Resets}
 
@@ -435,7 +435,7 @@ func WithNMTAuthorizer(a nmt.Authorizer) Option
 
 WithNMTAuthorizer makes the node's NMT slave ask a about every NMT command addressed to the node before executing it (nmt.WithAuthorizer says when it runs, with which context, and what a refusal is: the command is discarded; NMT has no response). The node's other decision points are options of its services: sdo.WithAuthorizer in [WithSDOServerOptions](#func-withsdoserveroptions), usdo.WithAuthorizer in [WithUSDOServerOptions](#func-withusdoserveroptions) and lss.WithAuthorizer in [WithLSS](#func-withlss).
 
-The SDO server stops answering when it receives a reset command addressed to the node, so that no request after the command is answered by a server the reset replaces (sdo.WithResetFence). When a reset is refused, the node replaces its SDO server as a reset would, without the reset: a transfer in progress at the command ends without an abort, and the requests received while the decision was pending are not answered.
+The SDO server stops answering when it receives a reset or stop command addressed to the node, so that no request after the command is answered by a server the reset replaces or by a stopped node (sdo.WithResetFence). When a reset is refused, the node replaces its SDO server as a reset would, without the reset; when a stop is refused, the server answers again. Either way a transfer in progress at the command ends without an abort, and the requests received while the decision was pending are not answered.
 
 #### func WithNMTCommandHandler
 

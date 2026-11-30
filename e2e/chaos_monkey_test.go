@@ -150,7 +150,8 @@ func monkeyNodeSDO(t *testing.T, cfg chaos.Config, rng *rand.Rand) {
 		})
 	}
 
-	var ok, failed int
+	var ok, failed, staleStop int
+	var stopVal uint32 // the value of IdxOut32 for the current stop
 	check := func(what string, err error) bool {
 		t.Helper()
 		switch {
@@ -170,9 +171,28 @@ func monkeyNodeSDO(t *testing.T, cfg chaos.Config, rng *rand.Rand) {
 		switch op := rng.IntN(10); {
 		case op == 0:
 			// Stopped: SDO is refused (an abort or no answer), never served.
+			// The read is of an object only this operation reads, set to a
+			// new value once the node is stopped: a node serving the
+			// request would return that value. The client cannot tell a
+			// stale response from its own (LIMITATIONS.md): a response
+			// to a read of the object the link held back (repeated, then
+			// released by the next frame, here a heartbeat) is taken as
+			// the answer. With a reread of IdxParam, the object the other
+			// operations read, it was (nightly, arm64). Such a response
+			// carries a value of an earlier stop, and is counted.
 			sendNMT(canopen.NMTStop)
-			if _, err := c.Upload(tctx, nettest.IdxParam, 0); err == nil || !chaosClean(err) {
-				t.Fatalf("upload from a stopped node: %v", err)
+			stopVal++
+			if err := d.SetUint(nettest.IdxOut32, 0, uint64(stopVal)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := c.ReadUint(tctx, nettest.IdxOut32, 0)
+			switch {
+			case err == nil && got < uint64(stopVal):
+				staleStop++
+			case err == nil:
+				t.Fatalf("op %d: a stopped node served an upload (%x)", i, got)
+			case !chaosClean(err):
+				t.Fatalf("op %d: upload from a stopped node: unclean error %v", i, err)
 			}
 			sendNMT(canopen.NMTEnterPreOperational)
 		case op == 1:
@@ -231,5 +251,5 @@ func monkeyNodeSDO(t *testing.T, cfg chaos.Config, rng *rand.Rand) {
 	if got, err := clean.Upload(tctx, nettest.IdxDomain, 0); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("clean upload: %q, %v", got, err)
 	}
-	t.Logf("%d ok, %d failed cleanly; bridge %+v; client %+v", ok, failed, br.Stats(), c.Stats())
+	t.Logf("%d ok, %d failed cleanly, %d stale responses while stopped; bridge %+v; client %+v", ok, failed, staleStop, br.Stats(), c.Stats())
 }
