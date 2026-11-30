@@ -21,11 +21,13 @@ import (
 // The SDO server stops answering when it receives a reset or stop
 // command addressed to the node, so that no request after the command is
 // answered by a server the reset replaces or by a stopped node
-// (sdo.WithResetFence). When a reset is refused, the node replaces its
-// SDO server as a reset would, without the reset; when a stop is
-// refused, the server answers again. Either way a transfer in progress
-// at the command ends without an abort, and the requests received while
-// the decision was pending are not answered.
+// (sdo.WithResetFence); the USDO server of a CANopen FD node stops
+// answering at a stop command (usdo.WithStopFence). When a reset is
+// refused, the node replaces its SDO server as a reset would, without
+// the reset; when a stop is refused, the server (SDO or USDO) answers
+// again. Either way a transfer in progress at the command ends without
+// an abort, and the requests received while the decision was pending
+// are not answered.
 func WithNMTAuthorizer(a nmt.Authorizer) Option {
 	return func(c *config) { c.nmtAuth = a }
 }
@@ -53,17 +55,18 @@ func (n *Node) nmtOptions() []nmt.Option {
 
 // onCommand follows the decision about an NMT command: the SDO server
 // fenced itself at a reset command, which is not executed when refused,
-// so the node replaces the server, and it disabled itself at a stop
-// command, so the node enables it again for the state that holds; then
-// the application's handler, which finds the server answering.
+// so the node replaces the server, and the SDO or USDO server disabled
+// itself at a stop command, so the node enables it again for the state
+// that holds; then the application's handler, which finds the server
+// answering.
 func (n *Node) onCommand(ev nmt.CommandEvent) {
 	reset := ev.Command == canopen.NMTResetNode || ev.Command == canopen.NMTResetCommunication
 	switch {
-	case !ev.Refused || n.cfg.fd || n.closed.Load():
-	case reset:
-		n.renewServer()
+	case !ev.Refused || n.closed.Load():
 	case ev.Command == canopen.NMTStop:
 		n.applyState()
+	case reset && !n.cfg.fd:
+		n.renewServer()
 	}
 	if h := n.cfg.onCommand; h != nil {
 		callback.Do(n.log, "command handler", func() { h(ev) })

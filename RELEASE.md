@@ -5,6 +5,100 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.8.0
+
+**Date:** 2026-12-01
+**Previous release:** v0.7.2
+
+### Behaviour changes
+
+- `node`, `nmt`: a node switches its services (SDO or USDO server,
+  PDOs, MPDOs) **before** its NMT slave takes the new state, no longer
+  after. `Node.State`, the heartbeat, node guarding and the handler of
+  `node.WithStateHandler` therefore report Operational only once the
+  PDOs run, and Pre-operational, Stopped or Initialising only once they
+  stopped; while a transition runs the node reports the state it leaves.
+  Before, the slave took the state and logged it, and the node enabled
+  the PDOs afterwards: a master that sent process data on the
+  Operational heartbeat could lose it (`TestStateFollowsServices` fails
+  without the change), and a SYNC in between opened no window (the
+  `SyncWindow` flake of #43). CiA 301 v4.0.2 9.4.2.2.3 ("Transitioning
+  to OPERATIONAL creates all PDOs") and Lely (`co_nmt_start_on_enter`:
+  services, then state, then indication) order it the same way.
+- `nmt.Slave` makes one state transition at a time: a state change by
+  another goroutine (an NMT command, `SetState`, `Reset`, the error
+  behaviour of 0x1029) waits until the running one took its state, and
+  `Node.SetState` returns once the state and its services switched.
+- Entering Operational has no failure: enabling a PDO cannot fail. A
+  PDO whose configuration is not usable (its mapping names an object the
+  dictionary lacks, for example; CiA 301 refuses such a mapping when it
+  is written) is inactive, logged when its configuration is read
+  ("PDO configuration not usable, PDO inactive"), and the node enters
+  Operational with the PDOs that are usable. This was already so; it is
+  now documented and tested (`TestOperationalWithUnusablePDO`).
+
+### Fixed
+
+- `node` (CANopen FD), `usdo` server: a USDO request received after an
+  NMT stop command for the node is no longer answered. The USDO server
+  of a CANopen FD node followed the state change only, which the NMT
+  slave makes after it took the state: in between (a log handler, a
+  loaded host) the node reported Stopped and still answered USDO, as
+  the SDO server did before v0.7.2 (`TestNoUSDOAnswerAfterStopCommand`
+  fails without the change; the new e2e chaos test `TestMonkeyNodeUSDO`
+  failed in 4 of 30 seeds). The node now gives its USDO server
+  `usdo.WithStopFence`, with the rules of the SDO server's stop fence:
+  the server disables itself at a stop command for its node-ID or all
+  nodes, in the order the command and the requests arrived, until
+  `SetEnabled(true)`; a stop received before the last
+  `SetEnabled(true)` (a stale one), with its time, or without a receive
+  timestamp does not disable it. A stop the NMT Authorizer refuses
+  enables the USDO server again before the command handler runs (a
+  request received while the decision was pending is not answered).
+
+### Added
+
+- `usdo`: `WithStopFence` (server option, see above) and
+  `Server.Enabled`.
+- `nmt`: `WithTransitionHandler`, called for every state change of a
+  `Slave` before it takes the new state (the node switches its services
+  there). A handler that does not return normally is logged and the
+  slave takes the state all the same; it must not change the slave's
+  state.
+
+### Documentation
+
+- LIMITATIONS.md, ARCHITECTURE.md, `node` package documentation: the
+  order of an NMT transition and its services, and what entering
+  Operational does with a PDO that is not usable.
+- LIMITATIONS.md: the USDO server is not fenced at an NMT reset command
+  (unlike the SDO server): a request right after a reset command can be
+  answered until the state change to Initialising disables the server.
+
+### Tests
+
+- e2e `TestHostileUSDOClient/session_flood_at_the_size_limit` no longer
+  fails when the responses to the flood take longer than 50 ms (the
+  race detector on CI, run 46476487358): the 16 accepted sessions then
+  time out (150 ms) before the test stopped reading, and their
+  `AbortTimeout` aborts, which the server must send, were taken for
+  unexpected responses. The test accepts one timeout abort per accepted
+  session, and only for it.
+- e2e `TestMonkeyNodeUSDO`: `TestMonkeyNodeSDO` for a CANopen FD node
+  and a USDO client (expedited, segmented and bulk transfers, stop,
+  pre-operational and reset commands through a chaos bridge), with a
+  slow log of the state change to Stopped. `make chaos` runs it.
+- `nmt`: the transition handler runs before the state is taken, while
+  the slave reports the old state and before the state handler; state
+  changes wait for each other; Close waits for a transition the slave's
+  goroutine runs. `node`: the RPDOs apply from the Operational heartbeat
+  and `Node.State` on and no longer from Stopped or Pre-operational on,
+  the state handler sees the services of its state, concurrent state
+  changes leave the services of the state that holds, Close from a
+  state handler and Close during state changes end cleanly.
+
+---
+
 ## v0.7.2
 
 **Date:** 2026-11-30

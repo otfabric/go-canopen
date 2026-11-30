@@ -75,7 +75,7 @@ Conventions shared by every package:
 | Type / function | Purpose |
 |-----------------|---------|
 | `NewMaster(bus)` | `Send(ctx, node, cmd)`: NMT commands (node 0 = all) |
-| `NewSlave(bus, node, opts...)` | State machine: `Start` (boot-up), `State`, `SetState`, `Reset(ctx, ResetApplication or ResetCommunication)` (reset node, reset communication), `SetNodeID` (pending); `WithStateHandler`, `WithResetHandler`, `WithBootUpHandler` (just before every boot-up message); node-ID `Unconfigured` (0xFF): no boot-up until a reset applies a pending node-ID |
+| `NewSlave(bus, node, opts...)` | State machine: `Start` (boot-up), `State`, `SetState`, `Reset(ctx, ResetApplication or ResetCommunication)` (reset node, reset communication), `SetNodeID` (pending); `WithStateHandler`, `WithTransitionHandler` (before the slave takes a new state, one transition at a time; since v0.8.0), `WithResetHandler`, `WithBootUpHandler` (just before every boot-up message); node-ID `Unconfigured` (0xFF): no boot-up until a reset applies a pending node-ID |
 | `WithFD(brs)` | CANopen FD: commands, boot-up and heartbeats in CAN FD frames, CAN FD frames accepted (master, slave, heartbeat producer and consumer) |
 | `NewHeartbeatProducer(bus, node, stateFunc, opts...)` | Heartbeat every `WithHeartbeatPeriod` or 0x1017; `SetPeriod`, `SetNodeID` |
 | `NewHeartbeatConsumer(bus, opts...)` | State of every node; supervision (`Monitor`, or 0x1016); `State`, `Status`, `Nodes`, `WaitState`, `WaitBootUp`, `Restart`; `HeartbeatEvent` (boot-up, state change, timeout, resumed) |
@@ -162,7 +162,7 @@ Conventions shared by every package:
 | Type / function | Purpose |
 |-----------------|---------|
 | `NewClient(bus, node, opts...)` | `Upload`, `Download` (one server), `UploadMulti`, `DownloadMulti` (a group or all); per call `UseBulk`, `Expect`, `WithCallTimeout`, `WithDataType`; `WithMaxSize` (upload limit, default 1 MiB) |
-| `NewServer(bus, d, opts...)` | Serves a dictionary to every client; `SetEnabled`, `SetNodeID`, `Sessions`; `WithGroups`, `WithMaxSessions`, `WithMaxSize`, `WithProcessingTime`, `WithTProcUnit`; `WithAuthorizer` (`Authorizer`, `Request` with the claimed client node-ID), `WithEvents` (`Event`), which `NewClient` refuses |
+| `NewServer(bus, d, opts...)` | Serves a dictionary to every client; `SetEnabled`, `Enabled`, `SetNodeID`, `Sessions`; `WithGroups`, `WithMaxSessions`, `WithMaxSize`, `WithProcessingTime`, `WithTProcUnit`; `WithStopFence` (no answer from an NMT stop command on, in frame order, used by `node`; since v0.8.0); `WithAuthorizer` (`Authorizer`, `Request` with the claimed client node-ID), `WithEvents` (`Event`), which `NewClient` refuses |
 | `AbortCode`, `AbortError`, `FromSDO` | One-byte USDO aborts and their SDO equivalents |
 | `Message`, `Decode`, `Frame`, `Command`, `Address` | The protocol |
 

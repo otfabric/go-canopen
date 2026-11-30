@@ -950,7 +950,8 @@ func TestHostileUSDOClient(t *testing.T) {
 	t.Run("session flood at the size limit", func(t *testing.T) {
 		_, m, rc := setup(t)
 		before := totalAlloc()
-		var accepted, busy int
+		var accepted, busy, timedOut int
+		open := map[uint8]bool{} // the sessions accepted and not timed out
 		for s := range 256 {
 			rc.send(t, req(t, usdo.Message{Cmd: usdo.CmdBulkInit, Session: uint8(s), Index: hDomain + uint16(s)%hDomains, Size: limit}))
 		}
@@ -960,16 +961,25 @@ func TestHostileUSDOClient(t *testing.T) {
 				break
 			}
 			switch r := decode(t, f); {
-			case r.Cmd == usdo.CmdBulkInitOK:
+			case r.Cmd == usdo.CmdBulkInitOK && !open[r.Session]:
 				accepted++
-			case r.Cmd == usdo.CmdAbort && (r.Abort == usdo.AbortBusy || r.Abort == usdo.AbortParallel):
+				open[r.Session] = true
+			case r.Cmd == usdo.CmdAbort && (r.Abort == usdo.AbortBusy || r.Abort == usdo.AbortParallel) && !open[r.Session]:
 				busy++
+			case r.Cmd == usdo.CmdAbort && r.Abort == usdo.AbortTimeout && open[r.Session]:
+				// An accepted session times out (150 ms) and is aborted.
+				// When the responses to the flood take longer than 50 ms (a
+				// loaded host, the race detector), the abort comes before
+				// 100 ms of silence ended this loop (CI run 46476487358:
+				// the 16 accepted sessions, and only they, timed out here).
+				timedOut++
+				delete(open, r.Session)
 			default:
 				t.Errorf("unexpected response %v", r)
 			}
 		}
 		grew := totalAlloc() - before
-		t.Logf("%d sessions accepted, %d refused busy, %d bytes allocated", accepted, busy, grew)
+		t.Logf("%d sessions accepted, %d refused busy, %d timed out while counted, %d bytes allocated", accepted, busy, timedOut, grew)
 		if accepted > 16 {
 			t.Errorf("the server accepted %d sessions (limit 16)", accepted)
 		}

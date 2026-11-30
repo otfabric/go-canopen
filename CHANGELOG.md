@@ -2,6 +2,19 @@
 
 Release notes with details are in [RELEASE.md](RELEASE.md).
 
+## v0.8.0 (2026-12-01)
+
+Behaviour change: a node switches its services before its NMT slave
+takes a new state, so it reports Operational (State, heartbeat, state
+handler) only once its PDOs run, and other states only once they
+stopped; the slave makes one transition at a time
+(`nmt.WithTransitionHandler`). Entering Operational has no failure: an
+unusable PDO configuration leaves that PDO inactive (logged).
+`node` (CANopen FD) and `usdo` server: a USDO request received after an
+NMT stop command is no longer answered; the server disables itself at
+the command, in frame order (`usdo.WithStopFence`), instead of at the
+state change that follows it.
+
 ## v0.7.2 (2026-11-30)
 
 `node` and `sdo` server: an SDO request received after an NMT stop

@@ -799,7 +799,17 @@ WithResetHandler calls h during an NMT reset of a [Slave](#type-slave), after th
 func WithStateHandler(h func(StateChange)) Option
 ```
 
-WithStateHandler calls h for every NMT state change of a [Slave](#type-slave). It runs on the goroutine that caused the change (the slave's for NMT commands, the caller's for Start, SetState and Reset) and must not block for long. Two changes made by different goroutines call it concurrently, in either order: read [Slave.State](#func-slave-state) for the state that holds. It may call the slave's methods, [Slave.Close](#func-slave-close) included (see there). A handler that does not return normally is logged and the slave goes on, as for every handler of this package.
+WithStateHandler calls h for every NMT state change of a [Slave](#type-slave), after the slave took the new state (and after the handler of [WithTransitionHandler](#func-withtransitionhandler) returned). It runs on the goroutine that caused the change (the slave's for NMT commands, the caller's for Start, SetState and Reset) and must not block for long. Two changes made by different goroutines call it concurrently, in either order: read [Slave.State](#func-slave-state) for the state that holds. It may call the slave's methods, [Slave.Close](#func-slave-close) included (see there). A handler that does not return normally is logged and the slave goes on, as for every handler of this package.
+
+#### func WithTransitionHandler
+
+```go
+func WithTransitionHandler(h func(StateChange)) Option
+```
+
+WithTransitionHandler calls h for every NMT state change of a [Slave](#type-slave) before the slave takes the new state: the place to switch the services of the node to the new state (CiA 301 v4.0.2 9.4.2.2.3: "Transitioning to OPERATIONAL creates all PDOs"), so that nothing that reads the state ([Slave.State](#func-slave-state), a [HeartbeatProducer](#type-heartbeatproducer), a [GuardResponder](#type-guardresponder), the handler of [WithStateHandler](#func-withstatehandler)) sees a state whose services do not run yet. Until h returns the slave reports the state it leaves.
+
+The slave makes one transition at a time: a state change by another goroutine (an NMT command, [Slave.SetState](#func-slave-setstate), [Slave.Reset](#func-slave-reset)) waits until h returned and the state was taken. h runs on a goroutine of its own while the goroutine making the change waits, and must not block for long; it must not change the slave's state ([Slave.SetState](#func-slave-setstate), [Slave.Reset](#func-slave-reset)): the change would wait for h. A handler that does not return normally is logged and the slave takes the new state all the same (NMT has no response that could refuse a command once executed; [WithAuthorizer](#func-withauthorizer) decides before).
 
 ### type ResetKind
 
@@ -842,13 +852,15 @@ type Slave struct {
 	// waiting for its turn ends at Close.
 
 	// identifier of the goroutine inside a reset
+	// trMu serialises the state transitions: the transition handler,
+	// then the new state.
 
 	// 0: none
 
 }
 ```
 
-Slave is the NMT slave state machine of a node (CiA 301 7.3.2.2): Initialising, then (after the boot-up message) Pre-operational, and the transitions the NMT commands addressed to the node or to all nodes request. Reset node and reset communication pass through Initialising, restore the dictionary areas, call the reset handler and send a new boot-up message.
+Slave is the NMT slave state machine of a node (CiA 301 7.3.2.2): Initialising, then (after the boot-up message) Pre-operational, and the transitions the NMT commands addressed to the node or to all nodes request. It makes one transition at a time, and takes the new state only after the handler of [WithTransitionHandler](#func-withtransitionhandler) returned. Reset node and reset communication pass through Initialising, restore the dictionary areas, call the reset handler and send a new boot-up message.
 
 A Slave is safe for concurrent use. Its state is the state source of a [HeartbeatProducer](#type-heartbeatproducer) and a [GuardResponder](#type-guardresponder) ([Slave.State](#func-slave-state)).
 
@@ -858,7 +870,7 @@ A Slave is safe for concurrent use. Its state is the state source of a [Heartbea
 func NewSlave(bus canopen.Bus, node canopen.NodeID, opts ...Option) (*Slave, error)
 ```
 
-NewSlave returns the NMT slave of a node, in state Initialising until Start. node is 1..127, or Unconfigured for a device that waits for its node-ID (LSS). Options: [WithLogger](#func-withlogger), [WithDictionary](#func-withdictionary), [WithStateHandler](#func-withstatehandler), [WithResetHandler](#func-withresethandler), [WithFD](#func-withfd).
+NewSlave returns the NMT slave of a node, in state Initialising until Start. node is 1..127, or Unconfigured for a device that waits for its node-ID (LSS). Options: [WithLogger](#func-withlogger), [WithDictionary](#func-withdictionary), [WithStateHandler](#func-withstatehandler), [WithTransitionHandler](#func-withtransitionhandler), [WithResetHandler](#func-withresethandler), [WithBootUpHandler](#func-withbootuphandler), [WithAuthorizer](#func-withauthorizer), [WithCommandHandler](#func-withcommandhandler), [WithFD](#func-withfd).
 
 #### func (Slave) Close
 

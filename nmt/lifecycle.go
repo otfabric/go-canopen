@@ -29,6 +29,7 @@ type config struct {
 	lifeFactor  uint8
 	guardSet    bool
 	onState     func(StateChange)
+	onTransit   func(StateChange)
 	onReset     func(ResetKind)
 	onBootUp    func()
 	onHeartbeat func(HeartbeatEvent)
@@ -104,8 +105,10 @@ func WithLifeGuarding(guardTime time.Duration, lifeTimeFactor uint8) Option {
 	return func(c *config) { c.guardTime, c.lifeFactor, c.guardSet = guardTime, lifeTimeFactor, true }
 }
 
-// WithStateHandler calls h for every NMT state change of a [Slave]. It
-// runs on the goroutine that caused the change (the slave's for NMT
+// WithStateHandler calls h for every NMT state change of a [Slave], after
+// the slave took the new state (and after the handler of
+// [WithTransitionHandler] returned). It runs on the goroutine that caused
+// the change (the slave's for NMT
 // commands, the caller's for Start, SetState and Reset) and must not
 // block for long. Two changes made by different goroutines call it
 // concurrently, in either order: read [Slave.State] for the state that
@@ -113,6 +116,26 @@ func WithLifeGuarding(guardTime time.Duration, lifeTimeFactor uint8) Option {
 // there). A handler that does not return normally is logged and the
 // slave goes on, as for every handler of this package.
 func WithStateHandler(h func(StateChange)) Option { return func(c *config) { c.onState = h } }
+
+// WithTransitionHandler calls h for every NMT state change of a [Slave]
+// before the slave takes the new state: the place to switch the
+// services of the node to the new state (CiA 301 v4.0.2 9.4.2.2.3:
+// "Transitioning to OPERATIONAL creates all PDOs"), so that nothing that
+// reads the state ([Slave.State], a [HeartbeatProducer], a
+// [GuardResponder], the handler of [WithStateHandler]) sees a state
+// whose services do not run yet. Until h returns the slave reports the
+// state it leaves.
+//
+// The slave makes one transition at a time: a state change by another
+// goroutine (an NMT command, [Slave.SetState], [Slave.Reset]) waits
+// until h returned and the state was taken. h runs on a goroutine of its
+// own while the goroutine making the change waits, and must not block
+// for long; it must not change the slave's state ([Slave.SetState],
+// [Slave.Reset]): the change would wait for h. A handler that does not
+// return normally is logged and the slave takes the new state all the
+// same (NMT has no response that could refuse a command once executed;
+// [WithAuthorizer] decides before).
+func WithTransitionHandler(h func(StateChange)) Option { return func(c *config) { c.onTransit = h } }
 
 // WithResetHandler calls h during an NMT reset of a [Slave], after the
 // dictionary areas were restored (see [WithDictionary]) and before the

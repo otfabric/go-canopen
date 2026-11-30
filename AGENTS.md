@@ -25,7 +25,7 @@ This repository follows **otfabric/engineering policy 1.7**, profile **protocol-
 1. Never lower `COVER_MIN` (90), extend the coverage exclusions in TESTING.md, add lint suppressions, or skip/delete tests to make CI pass.
 2. `*_REQUIRE_*` variables (`CANOPEN_REQUIRE_VCAN`, `CANOPEN_REQUIRE_TSHARK`, `CANOPEN_REQUIRE_INTEROP`) turn a missing **prerequisite** into a failure; capability skips (a stack without FD or 0x1010) stay skips.
 3. Never take `lcMu` inside `mu` in `master` (Start → boot → goBoot deadlock).
-4. A node enables its SDO server before boot-up, fences it at NMT reset (and disables it at NMT stop, in frame order) and opens it at boot-up (`sdo.WithResetFence`, `WithFenced`, `nmt.WithBootUpHandler`).
+4. A node enables its SDO server before boot-up, fences it at NMT reset (and disables it at NMT stop, in frame order) and opens it at boot-up (`sdo.WithResetFence`, `WithFenced`, `nmt.WithBootUpHandler`). The USDO server of a CANopen FD node disables itself at NMT stop the same way (`usdo.WithStopFence`). The node switches its services in the slave's transition handler, before the slave takes the state (`nmt.WithTransitionHandler`): nothing may report a state whose services do not run yet.
 5. Interop claims only from passing scenarios against the pinned canopen-interop release.
 6. No new runtime dependency beyond go-canbus without an ADR.
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
+	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -95,8 +97,12 @@ type Server struct {
 
 	enabled atomic.Bool
 	node    atomic.Uint32
-	active  atomic.Int64
-	st      serverStats
+
+	enMu      sync.Mutex // orders SetEnabled and a stop command (WithStopFence)
+	enabledAt time.Time  // the last SetEnabled(true), under enMu
+
+	active atomic.Int64
+	st     serverStats
 
 	// sessions are only used by the service goroutine (or a test calling
 	// handle).
@@ -127,7 +133,8 @@ func (ss *session) of() transfer {
 // NewServer returns a USDO server for d. It does not receive until
 // [Server.Start]. Options: [WithLogger], [WithTimeout], [WithBRS],
 // [WithNodeID], [WithGroups], [WithMaxSessions], [WithMaxSize],
-// [WithProcessingTime], [WithTProcUnit].
+// [WithProcessingTime], [WithTProcUnit], [WithAuthorizer], [WithEvents],
+// [WithStopFence].
 func NewServer(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Server, error) {
 	if bus == nil || d == nil {
 		return nil, errors.New("usdo: NewServer needs a bus and a dictionary")
@@ -162,8 +169,36 @@ func (s *Server) SetNodeID(id canopen.NodeID) error {
 
 // SetEnabled enables or disables the server (the node disables it while
 // NMT stopped). A disabled server ignores requests and drops its
-// transfers.
-func (s *Server) SetEnabled(on bool) { s.enabled.Store(on) }
+// transfers. With [WithStopFence], a stop command received before
+// SetEnabled(true) does not disable the server again, however late the
+// server gets to it.
+func (s *Server) SetEnabled(on bool) {
+	s.enMu.Lock()
+	defer s.enMu.Unlock()
+	if on {
+		s.enabledAt = time.Now()
+	}
+	s.enabled.Store(on)
+}
+
+// stopped disables the server for a stop command received at (its
+// receive timestamp), unless the server was enabled after it: the
+// command is stale, the state that enabled it followed the command. A
+// command with the time of the last SetEnabled(true) (a clock that
+// ticks coarsely) cannot be ordered and leaves the server to the state
+// change: a stale command must not disable a server enabled after it.
+func (s *Server) stopped(at time.Time) bool {
+	s.enMu.Lock()
+	defer s.enMu.Unlock()
+	if !at.After(s.enabledAt) {
+		return false
+	}
+	s.enabled.Store(false)
+	return true
+}
+
+// Enabled reports whether the server answers requests.
+func (s *Server) Enabled() bool { return s.enabled.Load() }
 
 // Sessions returns the number of transfers in progress.
 func (s *Server) Sessions() int { return int(s.active.Load()) }
@@ -180,7 +215,11 @@ func (s *Server) Start() error {
 		if err := s.SetNodeID(id); err != nil {
 			return nil, fmt.Errorf("usdo: server: %w", err)
 		}
-		sub, err := s.bus.Subscribe(canbus.WithFilters(filter(canopen.FuncSDORx)))
+		filters := filter(canopen.FuncSDORx)
+		if s.cfg.stopFence {
+			filters.Filters = append(filters.Filters, canbus.ExactStandard(canopen.FuncNMT))
+		}
+		sub, err := s.bus.Subscribe(canbus.WithFilters(filters))
 		if err != nil {
 			return nil, fmt.Errorf("usdo: subscribe: %w", err)
 		}
@@ -398,6 +437,16 @@ func (s *Server) open(k sessKey, ss *session) {
 
 // handle processes one received frame and returns the responses.
 func (s *Server) handle(f *canbus.Frame) []reply {
+	if s.cfg.stopFence && f.ID == canopen.FuncNMT && f.Flags&canbus.FlagExtended == 0 {
+		// A frame without a receive timestamp cannot be ordered against
+		// SetEnabled: the state change disables the server.
+		if s.stopCommand(f) && !f.Timestamp.IsZero() && s.stopped(f.Timestamp) {
+			for k := range s.sessions {
+				s.drop(k)
+			}
+		}
+		return nil
+	}
 	client, ok := sender(f, canopen.FuncSDORx)
 	if !ok {
 		s.st.ignr.Add(1)
@@ -677,4 +726,14 @@ func (s *Server) uploadSegment(k sessKey, m Message) []reply {
 		return s.completes(s.respond(k.client, out))
 	}
 	return s.respond(k.client, out)
+}
+
+// stopCommand reports whether an NMT frame is a stop command for the
+// server's node-ID or all nodes (WithStopFence). It accepts exactly the
+// frames the NMT slave of a CANopen FD node executes
+// (nmt.ParseCommandFD): a frame the slave ignores must not disable the
+// server, as no state change would follow to enable it again.
+func (s *Server) stopCommand(f *canbus.Frame) bool {
+	cmd, node, err := nmt.ParseCommandFD(f)
+	return err == nil && cmd == canopen.NMTStop && (node == 0 || node == s.NodeID())
 }

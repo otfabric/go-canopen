@@ -86,9 +86,10 @@ type Node struct {
 	driveID  atomic.Uint64 // identifier of the goroutine that steps the drive
 
 	// stMu serialises the enabling and disabling of the services for the
-	// NMT state: they follow the state the slave is in, whichever state
-	// change's handler runs last.
-	stMu sync.Mutex
+	// NMT state; applied is the state they were last switched to, the
+	// state the slave takes (or took) in its transition (stMu).
+	stMu    sync.Mutex
+	applied canopen.NMTState
 
 	mu   sync.Mutex // guards srv, stop, deferred and unhook
 	srv  *sdo.Server
@@ -194,7 +195,8 @@ func (n *Node) build(id canopen.NodeID) error {
 	if n.cfg.fd {
 		nopts = append(nopts, nmt.WithFD(n.cfg.brs))
 	}
-	slaveOpts := append(nopts, nmt.WithStateHandler(n.onState), nmt.WithResetHandler(n.onReset), nmt.WithBootUpHandler(n.onBootUp))
+	slaveOpts := append(nopts, nmt.WithTransitionHandler(n.onTransition), nmt.WithStateHandler(n.onState),
+		nmt.WithResetHandler(n.onReset), nmt.WithBootUpHandler(n.onBootUp))
 	n.slave, err = nmt.NewSlave(n.bus, id, append(slaveOpts, n.nmtOptions()...)...)
 	if err != nil {
 		return err
@@ -278,7 +280,10 @@ func (n *Node) build(id canopen.NodeID) error {
 	popts := []pdo.Option{pdo.WithLogger(lg), pdo.WithErrorHandler(n.onPDOError)}
 	if n.cfg.fd {
 		popts = append(popts, pdo.WithFD(n.cfg.brs))
-		uopts := append([]usdo.Option{usdo.WithLogger(lg), usdo.WithBRS(n.cfg.brs)}, n.cfg.usdoOpts...)
+		// The stop fence: a request that arrives after an NMT stop
+		// command is not answered, however late the state change
+		// disables the server.
+		uopts := append([]usdo.Option{usdo.WithLogger(lg), usdo.WithBRS(n.cfg.brs), usdo.WithStopFence()}, n.cfg.usdoOpts...)
 		if n.usdoS, err = usdo.NewServer(n.bus, n.d, uopts...); err != nil {
 			return err
 		}
@@ -547,21 +552,38 @@ func (n *Node) closeServices() {
 	}
 }
 
-// applyState enables and disables the services for the NMT state the
-// slave is in (CiA 301 table 79): SDO in Pre-operational and Operational,
-// PDOs in Operational only. It reports whether the PDOs are enabled.
-//
-// The state is read from the slave under stMu, not taken from the state
-// change that called: several goroutines change the state (NMT commands,
-// the error behaviour of 0x1029, the application), and their handlers run
-// in any order. Whichever runs last, the services follow the state that
-// holds.
-func (n *Node) applyState() (pdoOn bool) {
+// onTransition switches the services to the state the slave is about
+// to take: the slave takes it, and reports it (State, heartbeat, node
+// guarding, the state handler), only once this returned. So a node never
+// reports Operational before its PDOs run, nor Pre-operational, Stopped
+// or Initialising while they still run (CiA 301 v4.0.2 9.4.2.2.3:
+// transitioning to Operational creates all PDOs). The slave makes one
+// transition at a time.
+func (n *Node) onTransition(sc nmt.StateChange) {
 	n.stMu.Lock()
 	defer n.stMu.Unlock()
-	st := n.slave.State()
+	n.applied = sc.To
+	n.applyLocked(sc.To)
+}
+
+// applyState switches the services to the state of the last transition
+// again (after a refused command, which had disabled or replaced the SDO
+// or USDO server).
+func (n *Node) applyState() {
+	n.stMu.Lock()
+	defer n.stMu.Unlock()
+	n.applyLocked(n.applied)
+}
+
+// applyLocked enables and disables the services for NMT state st (CiA
+// 301 table 79): SDO in Pre-operational and Operational, PDOs in
+// Operational only. stMu is held. Enabling cannot fail: a PDO whose
+// configuration is not usable is inactive (pdo: logged when its
+// configuration is read), as CiA 301 has a PDO not valid not exist, and
+// the node enters the state with the PDOs that are.
+func (n *Node) applyLocked(st canopen.NMTState) {
 	sdoOn := st == canopen.StatePreOperational || st == canopen.StateOperational
-	pdoOn = st == canopen.StateOperational
+	pdoOn := st == canopen.StateOperational
 	n.mu.Lock()
 	srv := n.srv
 	n.mu.Unlock()
@@ -578,15 +600,14 @@ func (n *Node) applyState() (pdoOn bool) {
 		t.SetEnabled(pdoOn)
 	}
 	n.mp.setEnabled(pdoOn)
-	return pdoOn
 }
 
-// onState follows an NMT state change of the slave: the services are
-// enabled and disabled for the state that holds now (applyState), then
-// the application's state handler is called.
+// onState follows an NMT state change of the slave, whose services
+// onTransition switched before the slave took the state: the PDO
+// emergencies are cleared outside Operational, then the application's
+// state handler is called.
 func (n *Node) onState(sc nmt.StateChange) {
-	pdoOn := n.applyState()
-	if !pdoOn {
+	if n.slave.State() != canopen.StateOperational {
 		// Disabled RPDOs forget their errors: clear their emergencies.
 		n.clearPDOErrors()
 	}
