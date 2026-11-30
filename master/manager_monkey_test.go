@@ -29,7 +29,7 @@ import (
 // clean cause and then retried), that a slave reported booted holds its
 // configuration, and that nothing leaks.
 func TestMonkeyManagerBoot(t *testing.T) {
-	seeds := rand.New(rand.NewSource(time.Now().UnixNano()))
+	seeds := monkeySeeds(t)
 	for i := 0; i < iterations(3); i++ {
 		cfg := physicalFaults(seeds)
 		t.Run(fmt.Sprintf("seed%d", cfg.Seed), func(t *testing.T) {
@@ -104,7 +104,7 @@ func monkeyBoot(t *testing.T, cfg chaos.Config) {
 // node-ID twice), and the boot-up, retried while it fails cleanly, must
 // end with both slaves configured.
 func TestMonkeyLSSBoot(t *testing.T) {
-	seeds := rand.New(rand.NewSource(time.Now().UnixNano()))
+	seeds := monkeySeeds(t)
 	for i := 0; i < iterations(1); i++ {
 		cfg := physicalFaults(seeds)
 		t.Run(fmt.Sprintf("seed%d", cfg.Seed), func(t *testing.T) {

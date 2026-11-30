@@ -164,6 +164,17 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   carries its own session-ID, which the server accepts. A device that
   must not see a value twice or late needs an application check (a read
   back, a counter). The `usdo` chaos test accepts exactly this case.
+- **A repeated confirmation can confirm the next download of the same
+  object.** The confirmation of an expedited or segmented download names
+  only the object. When the bus repeats a download request (the server
+  stores and confirms it twice) and holds the second confirmation back
+  past the start of the client's next download of the same object, that
+  download takes it as its own; when its own request was lost, it
+  succeeds with the server still holding the earlier value. CiA 301 has
+  no sequence number to tell the confirmations apart. A completed upload
+  in between (a read back) excludes it: the client ignores a download
+  confirmation while an upload waits, and the upload's response comes
+  after every confirmation the server sent before it.
 - SDO interpretations where CiA 301 leaves room (a new initiate abandons
   a running transfer, out-of-sequence block segments are ignored, short
   frames are zero-padded): listed in the `sdo` package documentation.

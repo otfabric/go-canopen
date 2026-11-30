@@ -94,7 +94,10 @@ corrupt) sits between peers:
   a reset. Nothing succeeds with wrong data, the node only takes
   commanded states, no PDO crosses while the node is not operational, and
   everything shuts down without leaking goroutines. 5 seeds in `make
-  test`; `CANOPEN_CHAOS_ITERATIONS` (set by `make chaos`) for more.
+  test`; `CANOPEN_CHAOS_ITERATIONS` (set by `make chaos`) for more. The
+  base seed of the master monkey tests is logged; `CANOPEN_CHAOS_SEED`
+  replays it. `TestStaleDownloadConfirmation` scripts the sequence of a
+  failed seed (stale download confirmations behind a read back).
 - `master`: `TestMonkeyManagerBoot` (the CiA 302 network boot-up with a
   concise DCF through random faults) and `TestMonkeyLSSBoot`: two
   unconfigured devices, the network boot-up with the LSS step

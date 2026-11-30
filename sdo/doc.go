@@ -63,7 +63,12 @@
 //   - The client ignores initiate responses and aborts for another object
 //     (stale responses of earlier transfers, such as the abort a server
 //     sends for a repeated segment that reached it after its transfer
-//     ended) and waits on.
+//     ended) and waits on. So it does for an initiate response for its
+//     object of another kind than its request (a download's confirmation
+//     while an upload waits): it answers an earlier request, such as a
+//     repeated one. CiA 301 would abort with
+//     [canopen.AbortCommand]; a server that answers with the wrong kind
+//     makes the transfer time out instead.
 //   - Before each segment request (upload) or segment (download) the
 //     client discards the responses already received: they answer stale
 //     requests, such as a request of an earlier attempt delayed past this
