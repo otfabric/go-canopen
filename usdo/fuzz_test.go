@@ -294,8 +294,8 @@ func TestSendFailures(t *testing.T) {
 	}
 	s, _ := NewServer(failBus{fdPorts(t, 1)[0]}, device(t, 5))
 	_ = s.SetNodeID(5)
-	s.send(context.Background(), reply{1, Message{Cmd: CmdBulkLastOK}})
-	s.send(context.Background(), reply{1, Message{Cmd: 0x05}})
+	s.send(context.Background(), reply{to: 1, m: Message{Cmd: CmdBulkLastOK}})
+	s.send(context.Background(), reply{to: 1, m: Message{Cmd: 0x05}})
 	if s.Stats().SendErrors != 2 {
 		t.Error(s.Stats())
 	}

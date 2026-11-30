@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -241,7 +240,7 @@ func New(bus canopen.Bus, opts ...Option) (*Master, error) {
 	if bus == nil {
 		return nil, errors.New("master: New needs a bus")
 	}
-	c := config{log: slog.New(slog.NewTextHandler(io.Discard, nil)), parallel: 16}
+	c := config{log: slog.New(slog.DiscardHandler), parallel: 16}
 	for _, o := range opts {
 		o(&c)
 	}

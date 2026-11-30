@@ -3,7 +3,6 @@
 package mpdo
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 
@@ -75,18 +74,10 @@ func WithReceiveHandler(f func(Event)) Option {
 }
 
 func buildOptions(opts []Option) options {
-	o := options{log: slog.New(discard{})}
+	o := options{log: slog.New(slog.DiscardHandler)}
 	for _, f := range opts {
 		f(&o)
 	}
 	o.log = callback.Logger(o.log)
 	return o
 }
-
-// discard is a slog.Handler that drops everything.
-type discard struct{}
-
-func (discard) Enabled(context.Context, slog.Level) bool  { return false }
-func (discard) Handle(context.Context, slog.Record) error { return nil }
-func (d discard) WithAttrs([]slog.Attr) slog.Handler      { return d }
-func (d discard) WithGroup(string) slog.Handler           { return d }

@@ -124,11 +124,17 @@ Every long-running service follows one pattern:
   called on the service's own goroutine does not wait for it (the
   goroutine is recognised by its identifier, `internal/goid`), while a
   `Close` on any other goroutine waits until the handler has returned.
-- Application code the library calls (handlers, dictionary hooks and
-  watchers run by a service, the logger) is called through
-  `internal/callback`: when it does not return normally it is stopped
-  there and logged with its stack, with none of the service's state
-  locks held, and the service goes on.
+- Application code the library calls (handlers, decisions, dictionary
+  hooks and watchers run by a service, the logger) is called through
+  `internal/callback`, on a goroutine of its own while the service's
+  goroutine waits for it (since v0.7.0); that goroutine reports the
+  service goroutine's identifier (`goid.ActFor`), so that a `Close` from
+  the callback still does not wait for itself. When the callback panics
+  or calls `runtime.Goexit` it is stopped there and logged with its
+  stack, with none of the service's state locks held, and the service
+  goes on. A decision (`callback.Decide`) that does so refuses
+  (`ErrDecisionFailed`), and so does one that allows after its context
+  ended (`ErrLateDecision`).
 - The services with one goroutine share their Start/Close state
   (`internal/lifecycle`).
 - `Stats()` returns a JSON-taggable snapshot of counters

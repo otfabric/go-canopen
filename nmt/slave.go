@@ -62,7 +62,8 @@ type StateChange struct {
 
 // SlaveStats counts what a [Slave] did.
 type SlaveStats struct {
-	Commands uint64 `json:"commands"` // NMT commands executed
+	Commands uint64 `json:"commands"` // NMT commands addressed to the node (executed unless refused)
+	Refused  uint64 `json:"refused"`  // commands the Authorizer refused (WithAuthorizer)
 	Ignored  uint64 `json:"ignored"`  // commands for other nodes
 	Invalid  uint64 `json:"invalid"`  // malformed NMT frames
 	BootUps  uint64 `json:"bootUps"`  // boot-up messages sent
@@ -236,6 +237,9 @@ func (s *Slave) handle(ctx context.Context, f *canbus.Frame) {
 		return
 	}
 	s.cfg.log.Debug("nmt command", "command", cmd.String(), "node", int(node))
+	if !s.decide(cmd, node, f.Timestamp) {
+		return
+	}
 	switch cmd {
 	case canopen.NMTStart:
 		s.setState(canopen.StateOperational, cmd)
@@ -251,6 +255,31 @@ func (s *Slave) handle(ctx context.Context, f *canbus.Frame) {
 }
 
 var errIgnore = fmt.Errorf("ignore")
+
+// decide asks the Authorizer about a command addressed to the slave and
+// reports the decision; it reports whether the command is executed.
+func (s *Slave) decide(cmd canopen.NMTCommand, node canopen.NodeID, at time.Time) bool {
+	a, h := s.cfg.authorize, s.cfg.onCommand
+	if a == nil && h == nil {
+		return true
+	}
+	req := CommandRequest{ID: commandIDs.Add(1), Command: cmd, Node: node, Time: at}
+	var err error
+	if a != nil {
+		err = callback.Decide(s.ctx, s.cfg.log, "nmt authorizer", func(ctx context.Context) error { return a(ctx, req) })
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.stats.Refused++
+		s.mu.Unlock()
+		s.cfg.log.Info("nmt command refused", "command", cmd.String(), "node", int(node), "error", err)
+	}
+	if h != nil {
+		ev := CommandEvent{CommandRequest: req, Refused: err != nil, Err: err}
+		callback.Do(s.cfg.log, "command handler", func() { h(ev) })
+	}
+	return err == nil
+}
 
 // setState changes the state and calls the state handler on a change.
 func (s *Slave) setState(to canopen.NMTState, cmd canopen.NMTCommand) {

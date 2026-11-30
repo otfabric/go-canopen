@@ -104,4 +104,12 @@
 // (the server times out first when a request was lost). The client keeps
 // one subscription for its lifetime; it discards stale messages before
 // each transfer and resubscribes after a failed one.
+//
+// A [Server] asks the application about every transfer before it
+// accesses the dictionary ([WithAuthorizer]) and reports the facts of
+// every transfer ([WithEvents]). The dictionary's hooks and watchers run
+// on a goroutine of their own while the server waits: one that panics or
+// calls runtime.Goexit aborts its transfer with canopen.AbortGeneral, and
+// the server goes on. An SDO request names no client: its COB-ID is all
+// the server knows of the sender.
 package sdo

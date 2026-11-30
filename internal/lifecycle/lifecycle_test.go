@@ -51,6 +51,19 @@ func TestStartClose(t *testing.T) {
 	}
 }
 
+// TestContext: the context of a service ends at its first Close.
+func TestContext(t *testing.T) {
+	var s Service
+	ctx := s.Context()
+	if ctx.Err() != nil {
+		t.Fatal("context ended before Close")
+	}
+	s.Close()
+	if ctx.Err() == nil || s.Context().Err() == nil {
+		t.Error("context not ended by Close")
+	}
+}
+
 func TestCloseBeforeStart(t *testing.T) {
 	var s Service
 	s.Close()

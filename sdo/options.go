@@ -68,6 +68,8 @@ type config struct {
 	retries   int
 	resetNode canopen.NodeID // WithResetFence: 0 none
 	fenced    bool           // WithFenced
+	authorize Authorizer     // WithAuthorizer
+	events    func(Event)    // WithEvents
 }
 
 func defaultConfig() config {
@@ -97,7 +99,7 @@ func (c *config) check() error {
 		return fmt.Errorf("sdo: unknown block mode %d", c.mode)
 	}
 	if c.log == nil {
-		c.log = slog.New(discardHandler{})
+		c.log = slog.New(slog.DiscardHandler)
 	}
 	c.log = callback.Logger(c.log)
 	return nil

@@ -221,19 +221,30 @@ func (s *Server) Stats() ServerStats {
 	}
 }
 
-func (s *Server) newMachine(send func(frame)) *machine {
-	return &machine{
+func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machine {
+	m := &machine{
 		d: s.d, out: send, maxSize: s.cfg.maxSize, blkSize: u8(s.cfg.blkSize),
-		crcOK: s.cfg.crc, st: &s.st,
-		guard: func(access func()) { callback.Do(s.log, "dictionary hook", access) },
+		crcOK: s.cfg.crc, st: &s.st, c2s: s.c2s, s2c: s.s2c,
 	}
+	m.guard = func(c callback.Caller) bool { return m.g.Do(s.log, "dictionary hook", c) }
+	if a := s.cfg.authorize; a != nil {
+		m.decide = func(req Request) error {
+			dctx, cancel := context.WithTimeout(ctx, s.cfg.timeout)
+			defer cancel()
+			return callback.Decide(dctx, s.log, "sdo authorizer", func(ctx context.Context) error { return a(ctx, req) })
+		}
+	}
+	if h := s.cfg.events; h != nil {
+		m.event = func(ev Event) { callback.Do(s.log, "sdo event handler", func() { h(ev) }) }
+	}
+	return m
 }
 
 // run receives requests until the context ends. It owns the machine.
 func (s *Server) run(ctx context.Context) {
 	defer close(s.done)
 	s.runID.Store(goid.ID())
-	m := s.newMachine(func(f frame) {
+	m := s.newMachine(ctx, func(f frame) error {
 		cf := canFrame(s.s2c, f)
 		sctx, cancel := context.WithTimeout(ctx, s.cfg.timeout)
 		err := s.bus.Send(sctx, &cf)
@@ -247,6 +258,7 @@ func (s *Server) run(ctx context.Context) {
 			idx, sub := f.mux()
 			s.log.Debug("sdo: server abort", "index", idx, "sub", sub, "code", canopen.AbortCode(f.u32()))
 		}
+		return err
 	})
 	timeout, reackEvery := s.cfg.timeout, s.cfg.timeout/4
 	var progress, signal time.Time // last progress, last traffic or repeated acknowledgement

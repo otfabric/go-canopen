@@ -377,6 +377,9 @@ func NewGuardResponder(bus canopen.Bus, node canopen.NodeID, state func() canope
 		return nil, fmt.Errorf("nmt: guard responder needs a state source")
 	}
 	r := &GuardResponder{bus: bus, cfg: newConfig(opts), state: state, node: node, wake: make(chan struct{}, 1)}
+	if err := r.cfg.slaveOnly(); err != nil {
+		return nil, err
+	}
 	if d := r.cfg.dict; d != nil {
 		gt, err := d.GetUint(od.IndexGuardTime, 0)
 		if err != nil {

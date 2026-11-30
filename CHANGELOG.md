@@ -2,6 +2,17 @@
 
 Release notes with details are in [RELEASE.md](RELEASE.md).
 
+## v0.7.0 (2026-11-30)
+
+Policy 1.7: decision points and their facts. `sdo`, `usdo`, `nmt` and
+`lss` slaves and servers take `WithAuthorizer`, asked before an operation
+a peer asks for has any effect, and report each decision (`WithEvents`,
+`WithCommandHandler`, `WithDecisionHandler`); `node.WithNMTAuthorizer`.
+Every identity is claimed (CAN names no sender). Application code runs
+on a goroutine of its own, so `runtime.Goexit` in it no longer stops a
+service. Breaking: `node.New` fails for server options of the server the
+node does not have.
+
 ## v0.6.1 (2026-11-14)
 
 Fixes from the policy 1.6 review, no API change. Input bounds: an SDO

@@ -13,6 +13,8 @@ structure with `errors.As`.
 | `ErrDataType` | canopen | A value that does not fit its data type (encoding, local `Set` with a wrong length) |
 | `ErrProtocol` | canopen | A message that violates the protocol: an unexpected SDO command specifier or toggle bit from the server, a malformed EMCY or TIME frame |
 | `ErrBusy` | canopen | `Start` on a running service; the EMCY inhibit queue (256 messages) full |
+| `ErrDecisionFailed` | canopen | A decision point (`sdo`, `usdo`, `nmt`, `lss` `WithAuthorizer`) panicked or called `runtime.Goexit`: the operation is refused (SDO abort 0x08000000, USDO 0x10, NMT command discarded, LSS the default error code) and the service goes on. Carried by the `Err` of the decision's event. Since v0.7.0 |
+| `ErrLateDecision` | canopen | A decision point allowed after its context ended (the server's timeout, the service's `Close`); also matches the context's error. The operation is refused (SDO abort 0x05040000, USDO 0x12, NMT command discarded, LSS the default error code). Since v0.7.0 |
 | `ErrSyntax`, `*SyntaxError` | eds | A line `Parse` cannot read (line number and reason) |
 | `ErrNumber` | pdo | PDO number outside 1..512 |
 | `ErrDisabled`, `ErrInactive` | pdo | `TPDO.Transmit` while the TPDO is disabled (node not Operational), or while the PDO is not active (invalid COB-ID or empty mapping); `ErrInactive` also from `master.ListenTPDO` and `RPDOSender` for a node's inactive PDO |
@@ -63,7 +65,12 @@ if errors.Is(err, canopen.AbortReadOnly) { /* ... */ }
 
 The server aborts a transfer whose client stays silent longer than its
 timeout with `AbortTimeout`, and a download larger than `WithMaxSize`
-with `AbortOutOfMemory`.
+with `AbortOutOfMemory`. A transfer the Authorizer refuses (`sdo.WithAuthorizer`, since
+v0.7.0) is aborted with the `canopen.AbortCode` in the refusal's chain,
+else `AbortUnsupported`; a decision that did not return normally with
+`AbortGeneral`, a late one with `AbortTimeout`. A dictionary hook or
+watcher that panics or calls `runtime.Goexit` aborts its transfer with
+`AbortGeneral`.
 
 ### Abort codes
 
@@ -135,7 +142,11 @@ USDO aborts as errors that also match `*canopen.AbortError`.
 | 0x50..0x56 | `AbortNotMappable`, `AbortPDOLength`, `AbortNonMappable`, `AbortRPDOToTPDO`, `AbortTPDOToRPDO`, `AbortPDOValid`, `AbortMappingValid` | PDO mapping errors |
 | 0x60..0x62 | `AbortTransfer`, `AbortLocalControl`, `AbortDeviceState` | Data cannot be transferred or stored |
 
-The full list with the mapping to SDO codes is in the `usdo` package.
+The full list with the mapping to SDO codes is in the `usdo` package. A transfer `usdo.WithAuthorizer` refuses (since v0.7.0) is
+aborted with the `usdo.AbortCode` in the refusal's chain, else the USDO
+code of a `canopen.AbortCode` in it, else `AbortTransfer`; a decision
+that did not return normally with `AbortUnknown`, a late one with
+`AbortTimeout`.
 
 ## LSS errors
 
@@ -146,7 +157,11 @@ supported), `CodeStoreFailed` (2: storage error) and
 master returns a refusal as `*lss.ConfigError`; an unanswered confirmed
 service as `canopen.ErrTimeout` after `WithRetries`. A node with
 `WithLSS` answers "store configuration" with `CodeOutOfRange` when it has
-no `WithStore`, and with `CodeStoreFailed` when the store fails.
+no `WithStore`, and with `CodeStoreFailed` when the store fails. A
+service `lss.WithAuthorizer` refuses (since v0.7.0) is answered with the
+code of an `*lss.ConfigError` in the refusal's chain, else
+`CodeOutOfRange` (configure node-ID, configure bit timing) or
+`CodeStoreFailed` (store configuration).
 
 ## CiA 302 boot status
 

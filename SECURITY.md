@@ -36,6 +36,65 @@ commands, SDO requests and its producers only on request (`Scan` probes
 node-IDs by SDO only when called). Test against vcan, go-canbus's virtual
 bus or an isolated bench bus, never on a running machine.
 
+### No peer identity
+
+A CAN frame carries an identifier and data, nothing else: no sender, no
+address the bus checks. The CANopen services identify their peer only by
+the COB-ID a frame arrived on (an SDO request on 0x600 + node-ID, a USDO
+request on the CAN-ID of the client's node-ID, an NMT command on 0x000,
+LSS on 0x7E5), and any node on the bus can send on any COB-ID. Every
+field of a request that names a peer (`usdo.Request.Client`, the
+addressed node-ID of an `nmt.CommandRequest`, the LSS address that
+selected an `lss.Slave`) is therefore **claimed by the peer**: the
+decision points below take it as such, and none of them is an
+authentication. A deployment that needs to know who sent a request
+separates the bus physically or puts a gateway with its own security in
+front of it.
+
+### Decision points
+
+Since v0.7.0 an application can refuse, at the library's boundary, each
+class of operation a peer asks a node to execute. Each decision point is
+an option of the service that executes the operation, of the shape
+`func(ctx context.Context, req Request) error`: nil allows, an error
+refuses. All of them are **supplemental**: they run after the checks of
+the specification and of the dictionary, and can only refuse what those
+allow. A configured one is used or construction fails: `nmt.NewHeartbeatProducer`,
+`NewHeartbeatConsumer` and `NewGuardResponder` fail with
+`nmt.WithAuthorizer`, `usdo.NewClient` with `usdo.WithAuthorizer`, and
+`node.New` with `WithSDOServerOptions` on a CANopen FD node or
+`WithUSDOServerOptions` on a classical one (which would leave the
+options unused). A decision that panics or calls `runtime.Goexit`
+refuses (`canopen.ErrDecisionFailed`), one that allows after its context
+ended refuses (`canopen.ErrLateDecision`), and the service goes on; a
+decision that blocks grants nothing and holds what the table says until
+it returns or the service closes.
+
+| Decision point | Asked about | Runs on, holds meanwhile | Context ends at | Refusal on the wire | Grants |
+|---|---|---|---|---|---|
+| `sdo.WithAuthorizer` (a node: `node.WithSDOServerOptions`) | every upload before the read and its hooks; every download (expedited, segmented, block) once its data is complete and passed the checks (object exists and is writable, type, size, limits), before the write, its hooks and watchers | a goroutine of its own while the server's goroutine waits: the server answers no request meanwhile; the transfer stays open | the server's timeout (`sdo.WithTimeout`) and `Server.Close` (a node's `Close`, and the renewal of the server at a reset) | the SDO abort of the `canopen.AbortCode` in the error's chain (for example 0x06010000 unsupported access, 0x06010002 read only, 0x08000020 cannot transfer, 0x08000021 local control, 0x08000022 device state), else 0x06010000; a failed decision 0x08000000, a late one 0x05040000 | one transfer |
+| `usdo.WithAuthorizer` (a CANopen FD node: `node.WithUSDOServerOptions`) | as the SDO server, for expedited, segmented and bulk downloads and uploads, also those to a broadcast or group address (each server decides its own) | a goroutine of its own while the server's goroutine waits: no session is served meanwhile | the server's timeout (`usdo.WithTimeout`) and `Server.Close` | the `usdo.AbortCode` in the chain, else the USDO code of a `canopen.AbortCode` (`usdo.FromSDO`), else 0x60 (`AbortTransfer`); failed 0x10, late 0x12 | one transfer |
+| `nmt.WithAuthorizer` (a node: `node.WithNMTAuthorizer`) | start, stop, enter pre-operational, reset node and reset communication addressed to the slave (its node-ID or all nodes), before the state change or reset | a goroutine of its own while the slave's goroutine waits: no other NMT command is executed (they wait in order); heartbeat and the other services go on | `Slave.Close` (a node's `Close`); no deadline | none: NMT has no response, the command is discarded and the master sees only that the state (heartbeat, node guarding) did not change | one command; the state a start grants lasts until the next command, local change or reset |
+| `lss.WithAuthorizer` (a node: `node.WithLSS`) | configure node-ID (after the range check), configure bit timing (after the table check), activate bit timing and store configuration, before their handlers and before the pending settings change | a goroutine of its own while the slave's goroutine waits: no LSS request is answered | `Slave.Close`; no deadline (an LSS master ignores a late response) | the error code of an `*lss.ConfigError` in the chain, else 1 (configure: out of range) or 2 (store failed); activate bit timing has no response, its handler is skipped | one service |
+
+Inputs: `sdo.Request`, `usdo.Request`, `nmt.CommandRequest` and
+`lss.Request` describe the operation (the object and the data to be
+written; the command; the setting): changing them changes nothing the
+service executes, and the data of a download is borrowed until the
+decision returns. Each carries an identifier unique in the process,
+which the facts of the operation carry too (OBSERVABILITY.md).
+
+A decision that calls the service's `Close` (or the node's) does not
+wait for itself: `Close` returns, the context ends, and the operation
+does not start even when the decision then allows (late). A node's NMT
+slave asks before a reset; the SDO server, which stops answering at a
+reset command addressed to the node so that no request after it is
+answered by the server the reset replaces, is renewed when the reset is
+refused: a transfer in progress at the command ends without an abort,
+and requests received while the decision was pending are not answered.
+
+Not decided, and why, is listed in LIMITATIONS.md ("Decision points").
+
 ### Untrusted input
 
 Received frames, EDS and DCF files are untrusted input. The frame and
@@ -85,9 +144,12 @@ report errors instead of panicking. Resource bounds:
   previous segment does not extend the response timeout; a malformed NMT
   frame on ID 0 cannot fence the SDO server.
 - Application code that the services call for a received frame (handlers,
-  the dictionary's hooks and watchers, the log handler) is stopped where
-  it is called when it does not return normally, and logged with its
-  stack; the service goes on (OBSERVABILITY.md, LIMITATIONS.md).
+  decisions, the dictionary's hooks and watchers, the clock of
+  `pdo.WithClock`, the log handler) is stopped where it is called when it
+  panics or calls `runtime.Goexit`, and logged with its stack; the
+  service goes on (OBSERVABILITY.md, LIMITATIONS.md). Since v0.7.0 it
+  runs on a goroutine of its own while the service waits, so that a
+  `runtime.Goexit` ends that goroutine and not the service's.
 - A closed service, node or master sends nothing: operations fail with
   `ErrClosed` (LIMITATIONS.md lists the single frames an application
   call may still complete).

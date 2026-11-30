@@ -83,6 +83,9 @@ func NewClient(bus canopen.Bus, node canopen.NodeID, opts ...Option) (*Client, e
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
+	if cfg.authorize != nil || cfg.events != nil {
+		return nil, errServerOnly
+	}
 	return &Client{bus: bus, node: node, cfg: cfg, convs: map[uint8]chan resp{}, next: 1}, nil
 }
 

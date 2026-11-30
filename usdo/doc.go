@@ -96,4 +96,9 @@
 // it returns), Close, Stats. A server runs one goroutine and any number of
 // sessions (up to [WithMaxSessions]); a client runs one dispatcher
 // goroutine and transfers on the callers' goroutines.
+//
+// A [Server] asks the application about every transfer before it
+// accesses the dictionary ([WithAuthorizer]) and reports the facts of
+// every transfer ([WithEvents]); the client node-ID of a request is the
+// one its CAN-ID claims.
 package usdo

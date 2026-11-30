@@ -71,7 +71,9 @@ With [WithProgram](#func-withprogram) the node serves the program download objec
 
 [Node.Close](#func-node-close) closes every service, and the services remove the hooks and watchers they installed on the dictionary: a dictionary may be given to successive nodes (see [od.Dictionary.HookCount](https://pkg.go.dev/github.com/otfabric/go-canopen/od#Dictionary.HookCount)). Close is safe to call more than once and from several goroutines; every call returns only when the node's goroutines have ended. After it the node sends nothing: [Node.SetState](#func-node-setstate), [Node.Reset](#func-node-reset) and [Node.SendTime](#func-node-sendtime) fail with canopen.ErrClosed, as the methods of its services do, and a reset in progress sends no boot-up message.
 
-Callbacks (the options' handlers, and the dictionary's hooks and watchers when a service accesses the dictionary) run on the goroutines of the services, one call at a time per service, and must not block for long: the service does nothing else meanwhile. A callback may call the node's methods, and Close: Close then does not wait for the goroutine the callback runs on, which ends when the callback returns. A callback that does not return normally is logged at error level with its stack ("callback did not return normally", [WithLogger](#func-withlogger)), and the node goes on: a request whose hook did so is refused with canopen.AbortGeneral.
+Callbacks (the options' handlers, and the dictionary's hooks and watchers when a service accesses the dictionary) run on the goroutines of the services, one call at a time per service, and must not block for long: the service does nothing else meanwhile. A callback may call the node's methods, and Close: Close then does not wait for the goroutine the callback runs on, which ends when the callback returns. A callback that panics or calls runtime.Goexit (it runs on a goroutine of its own while the service waits) is logged at error level with its stack ("callback did not return normally", [WithLogger](#func-withlogger)), and the node goes on: a request whose hook did so is refused with canopen.AbortGeneral.
+
+The application decides the operations a peer asks of the node at the node's boundary: SDO (or USDO) transfers with sdo.WithAuthorizer in [WithSDOServerOptions](#func-withsdoserveroptions) (usdo.WithAuthorizer in [WithUSDOServerOptions](#func-withusdoserveroptions)), NMT commands with [WithNMTAuthorizer](#func-withnmtauthorizer), LSS configuration with lss.WithAuthorizer in [WithLSS](#func-withlss). A CAN frame names no sender: none of them authenticates a peer (SECURITY.md).
 
 ## Constants
 
@@ -425,6 +427,24 @@ func WithLogger(l *slog.Logger) Option
 
 WithLogger logs the node's events, and those of its services, to l. The default logs nothing.
 
+#### func WithNMTAuthorizer
+
+```go
+func WithNMTAuthorizer(a nmt.Authorizer) Option
+```
+
+WithNMTAuthorizer makes the node's NMT slave ask a about every NMT command addressed to the node before executing it (nmt.WithAuthorizer says when it runs, with which context, and what a refusal is: the command is discarded; NMT has no response). The node's other decision points are options of its services: sdo.WithAuthorizer in [WithSDOServerOptions](#func-withsdoserveroptions), usdo.WithAuthorizer in [WithUSDOServerOptions](#func-withusdoserveroptions) and lss.WithAuthorizer in [WithLSS](#func-withlss).
+
+The SDO server stops answering when it receives a reset command addressed to the node, so that no request after the command is answered by a server the reset replaces (sdo.WithResetFence). When a reset is refused, the node replaces its SDO server as a reset would, without the reset: a transfer in progress at the command ends without an abort, and the requests received while the decision was pending are not answered.
+
+#### func WithNMTCommandHandler
+
+```go
+func WithNMTCommandHandler(h func(nmt.CommandEvent)) Option
+```
+
+WithNMTCommandHandler calls h with the decision about every NMT command addressed to the node (nmt.WithCommandHandler), before the command is executed and, for a refused reset, after the SDO server was replaced (the requests received from then on are answered).
+
 #### func WithProgram
 
 ```go
@@ -504,7 +524,7 @@ type Stats struct {
 	Suppressed uint64 `json:"suppressed"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
-	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed)
+	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)
 	Heartbeat         nmt.HeartbeatProducerStats `json:"heartbeat"`
 	HeartbeatConsumer nmt.HeartbeatConsumerStats `json:"heartbeatConsumer"`
 	Guard             nmt.GuardStats             `json:"guard"`

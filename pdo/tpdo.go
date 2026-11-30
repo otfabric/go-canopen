@@ -12,7 +12,6 @@ import (
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
-	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -78,6 +77,8 @@ type TPDO struct {
 	lastSent  time.Time
 	lastData  []byte
 	evDue     time.Time // event timer deadline
+	acc       access    // the reads of a transmission
+	errs      []error   // their errors (under acc.mu)
 
 	st struct {
 		sent, sendErrors, readErrors, unchanged, syncs, rtrs, eventTimers, windowMissed atomic.Uint64
@@ -289,18 +290,29 @@ func (t *TPDO) Transmit(ctx context.Context) error {
 // read reads and packs the mapped objects.
 func (t *TPDO) read(m Mapping) ([]byte, error) {
 	vals := make([][]byte, len(m))
-	for i, e := range m {
-		// The read runs the dictionary's read hooks, which are the
-		// application's code.
-		var b []byte
-		err := error(canopen.AbortGeneral)
-		callback.Do(t.log, "dictionary hook", func() { b, err = t.d.Read(e.Index, e.SubIndex) })
-		if err != nil {
-			t.st.readErrors.Add(1)
-			t.log.Warn("read mapped object", "object", e, "err", err)
-			return nil, fmt.Errorf("pdo: TPDO%d: read %s: %w", t.n, e, err)
+	// The reads run the dictionary's read hooks, which are the
+	// application's code.
+	a := &t.acc
+	a.mu.Lock()
+	if cap(t.errs) < len(m) {
+		t.errs = make([]error, len(m))
+	}
+	errs := t.errs[:len(m)]
+	clear(errs)
+	a.log, a.d = t.log, t.d
+	a.run(m, vals, errs, true)
+	bad, err := -1, error(nil)
+	for i, e := range errs {
+		if e != nil {
+			bad, err = i, e
+			break
 		}
-		vals[i] = b
+	}
+	a.mu.Unlock()
+	if bad >= 0 {
+		t.st.readErrors.Add(1)
+		t.log.Warn("read mapped object", "object", m[bad], "err", err)
+		return nil, fmt.Errorf("pdo: TPDO%d: read %s: %w", t.n, m[bad], err)
 	}
 	data, err := pack(m, vals, t.opt.maxBits())
 	if err != nil {

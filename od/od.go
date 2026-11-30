@@ -170,18 +170,20 @@ func (o *Object) Sub(sub uint8) *Variable {
 // that other code modifies.
 //
 // Hooks and watchers run on the goroutine that accesses the dictionary:
-// the application's own for its calls, and for a remote access the
-// goroutine of the service that makes it (the SDO or USDO server, an
-// RPDO, an MPDO consumer, the caller of a TPDO's OnSync or Transmit, the
-// NMT slave for the restore of a reset). The dictionary holds no lock
-// while they run: they may call the dictionary, and the service, whose
-// other work waits until they return, so they must not block for long.
-// A hook may close the service that runs it, or its node (see the Close
-// of that service). A hook or watcher that does not return normally
-// ends the application's own call as it would end any call; when a
-// service made the access, the service logs it with its stack
-// ("callback did not return normally"), treats the access as refused
-// with [canopen.AbortGeneral], and goes on.
+// the application's own for its calls; for a remote access a service
+// makes (the SDO or USDO server, an RPDO, an MPDO consumer, the caller of
+// a TPDO's OnSync or Transmit, the NMT slave for the restore of a reset)
+// a goroutine of their own, on which the access runs while the service's
+// goroutine waits for it. The dictionary holds no lock while they run:
+// they may call the dictionary, and the service, whose other work waits
+// until they return, so they must not block for long. A hook may close
+// the service that runs it, or its node (see the Close of that service).
+// A hook or watcher that panics or calls runtime.Goexit ends the
+// application's own call as it would end any call; when a service made
+// the access, the service logs it with its stack ("callback did not
+// return normally"), treats the access as refused with
+// [canopen.AbortGeneral], and goes on (a PDO: the object and the objects
+// mapped after it).
 type ReadHook func(v *Variable, stored []byte) ([]byte, error)
 
 // WriteHook is called on a remote write of a sub-object before the value

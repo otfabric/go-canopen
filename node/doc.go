@@ -146,8 +146,16 @@
 // for long: the service does nothing else meanwhile. A callback may call
 // the node's methods, and Close: Close then does not wait for the
 // goroutine the callback runs on, which ends when the callback returns.
-// A callback that does not return normally is logged at error level with
-// its stack ("callback did not return normally", [WithLogger]), and the
-// node goes on: a request whose hook did so is refused with
+// A callback that panics or calls runtime.Goexit (it runs on a goroutine
+// of its own while the service waits) is logged at error level with its
+// stack ("callback did not return normally", [WithLogger]), and the node
+// goes on: a request whose hook did so is refused with
 // canopen.AbortGeneral.
+//
+// The application decides the operations a peer asks of the node at the
+// node's boundary: SDO (or USDO) transfers with sdo.WithAuthorizer in
+// [WithSDOServerOptions] (usdo.WithAuthorizer in
+// [WithUSDOServerOptions]), NMT commands with [WithNMTAuthorizer], LSS
+// configuration with lss.WithAuthorizer in [WithLSS]. A CAN frame names
+// no sender: none of them authenticates a peer (SECURITY.md).
 package node

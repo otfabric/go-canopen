@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+
+package pdo
+
+import (
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
+)
+
+// access is the dictionary access of one PDO: the writes of a received
+// PDO's mapped objects, or the reads of a transmitted one. The
+// dictionary's hooks and watchers are the application's code: the whole
+// access runs as one guarded call (callback.Guard), on a goroutine of its
+// own, so that one that calls runtime.Goexit does not end the PDO's
+// goroutine; inside it each object's access stops a panic of its own
+// (callback.Inline), so that the others are still accessed. The access
+// is kept in the PDO and serialised by mu, so that it allocates nothing.
+type access struct {
+	mu   sync.Mutex
+	g    callback.Guard
+	log  *slog.Logger
+	d    dict
+	m    Mapping
+	vals [][]byte // written, or read
+	errs []error  // per mapped object
+	i    int      // the object being accessed
+	read bool
+}
+
+// errGeneral is the error of an access that did not return normally,
+// converted once so that a call allocates nothing.
+var errGeneral error = canopen.AbortGeneral
+
+// dict is the dictionary access a PDO makes.
+type dict interface {
+	Read(index uint16, sub uint8) ([]byte, error)
+	Write(index uint16, sub uint8, data []byte) error
+}
+
+// Call accesses the mapped objects from a.i on.
+func (a *access) Call() {
+	for ; a.i < len(a.m); a.i++ {
+		e := a.m[a.i]
+		if e.IsDummy() && !a.read {
+			continue
+		}
+		err := errGeneral
+		fail := callback.Inline("dictionary hook", func() {
+			if a.read {
+				a.vals[a.i], err = a.d.Read(e.Index, e.SubIndex)
+			} else {
+				err = a.d.Write(e.Index, e.SubIndex, a.vals[a.i])
+			}
+		})
+		fail.Report(a.log)
+		a.errs[a.i] = err
+		if err != nil && a.read {
+			// A transmission needs every object: the others are not read.
+			a.i = len(a.m)
+			return
+		}
+	}
+}
+
+// run accesses the mapped objects of m; errs[i] is the error of object
+// i (nil when it succeeded). A read stops at the first error. A hook
+// that ends its goroutine fails the object it was called for and the
+// objects after it.
+func (a *access) run(m Mapping, vals [][]byte, errs []error, read bool) {
+	a.m, a.vals, a.errs, a.i, a.read = m, vals, errs, 0, read
+	if !a.g.Do(a.log, "dictionary hook", a) {
+		for ; a.i < len(m); a.i++ {
+			errs[a.i] = errGeneral
+		}
+	}
+	a.m, a.vals, a.errs = nil, nil, nil
+}
+
+// guardClock returns the clock of WithClock guarded: one that does not
+// return normally is logged and the system clock's time is used.
+func guardClock(log *slog.Logger, now func() time.Time) func() time.Time {
+	return func() time.Time {
+		t := time.Now()
+		callback.Do(log, "clock", func() { t = now() })
+		return t
+	}
+}

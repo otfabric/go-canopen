@@ -3,18 +3,140 @@
 Releases are made with the Release workflow (Actions → Release → bump):
 it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
-`## v0.6.3
+`## vX.Y.Z` and closed by a line `---`, before running it.
 
-**Date:** 2026-11-15
-**Previous release:** v0.6.2
+## v0.7.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.6.4
+
+### Summary
+
+OT Fabric engineering policy 1.7: decision points for the operations a
+peer asks a node to execute (application-defined enforcement, SEC-R02)
+and typed facts of every decision (OBS-R02). The SDO and USDO servers,
+the NMT slave and the LSS slave each take an `Authorizer`, asked before
+the operation has any effect, and report each decision. CAN frames carry
+no sender: every identity a decision sees is claimed by the peer
+(SECURITY.md, "No peer identity"). The application code the services
+call now runs on a goroutine of its own, so that one calling
+`runtime.Goexit` no longer stops the service. One breaking change in
+`node.New` (below).
+
+### Breaking
+
+- `node.New` fails when it is given `WithSDOServerOptions` for a CANopen
+  FD node (which has a USDO server) or `WithUSDOServerOptions` for a
+  classical node (which has an SDO server). Before, the options were
+  silently unused, an Authorizer among them would be. Consumers:
+  canopenctl and canopen-interop pass neither option, and no change is
+  needed there; an application that passed them to the wrong kind of
+  node gets the error at `New` and drops the option.
+
+### Added
+
+- `sdo.WithAuthorizer` (`Authorizer`, `Request`, `Operation`,
+  `TransferType`): an SDO server asks about every upload before the read
+  and its hooks, and about every download (expedited, segmented, block)
+  once its data is complete and passed the dictionary's checks, before
+  the write, its hooks and watchers. A refusal is aborted with the
+  `canopen.AbortCode` of the error (default `AbortUnsupported`).
+  `sdo.WithEvents` (`Event`, `EventKind`): decided, abort sent, abort
+  received and completed, keyed by the transfer's ID.
+- `usdo.WithAuthorizer` and `usdo.WithEvents`: the same for the USDO
+  server of a CANopen FD node; `Request.Client` is the claimed client
+  node-ID. `usdo.NewClient` fails with either option.
+- `nmt.WithAuthorizer` (`Authorizer`, `CommandRequest`) and
+  `nmt.WithCommandHandler` (`CommandEvent`): a slave asks about every
+  NMT command addressed to it before executing it; a refused command is
+  discarded (NMT has no response). `nmt.SlaveStats.Refused` counts them.
+  `NewHeartbeatProducer`, `NewHeartbeatConsumer` and `NewGuardResponder`
+  fail with these options; `NewMaster` and `NewGuardMaster` ignore them.
+- `lss.WithAuthorizer` (`Authorizer`, `Request`) and
+  `lss.WithDecisionHandler` (`Decision`): a slave asks about configure
+  node-ID, configure bit timing, activate bit timing and store
+  configuration before their handlers; a refusal answers the error code
+  of an `*lss.ConfigError` in the error, else the code a handler's error
+  gets.
+- `node.WithNMTAuthorizer` and `node.WithNMTCommandHandler`. When a reset
+  is refused, the node renews its SDO server, which stopped answering at
+  the reset command (`sdo.WithResetFence`).
+- `canopen.ErrDecisionFailed` (a decision panicked or called
+  `runtime.Goexit`) and `canopen.ErrLateDecision` (it allowed after its
+  context ended: the server's timeout, the service's `Close`): both
+  refuse.
 
 ### Changed
 
-- Requires go-canbus v0.11.0 (was v0.10.1). go-canopen does not use the kernel ISO-TP connection, so its behaviour is unchanged.
+- Handlers, dictionary hooks and watchers, decisions, the clock of
+  `pdo.WithClock` and the log handler that a service calls run on a
+  goroutine of their own while the service waits. One that calls
+  `runtime.Goexit` ends that goroutine, is logged like a panic, and the
+  service goes on; before, it ended the service's goroutine (an SDO
+  server then answered nothing until the next reset, an NMT slave
+  executed no further command). A PDO's dictionary access runs as one
+  such call per PDO: a hook that panics fails its object, one that calls
+  `runtime.Goexit` its object and the objects mapped after it. The call
+  costs a goroutine hand-off; allocations are pinned
+  (`sdo.TestUnsetPathAllocations`: 3 per upload and per download, 5
+  and 4 in v0.6.4; `pdo.TestUnsetPathAllocations`: 10 per received PDO
+  and 5 per transmitted one, 9 and 4 in v0.6.4).
+- The default loggers of the services discard with `slog.DiscardHandler`.
+- `nmt.SlaveStats.Commands` counts the commands addressed to the node,
+  executed unless refused (without an Authorizer: as before).
+- The SDO server counters of a node (`node.Stats().SDO`) restart also
+  after a refused reset, when the server is renewed.
+
+### Fixed
+
+- The introduction of this file held the v0.6.3 section inside its
+  example heading; v0.6.3 is a section of its own again.
+
+### Documentation
+
+- SECURITY.md: "No peer identity" and "Decision points" (where each
+  runs, what it holds, its context, input, refusal on the wire and
+  grant). LIMITATIONS.md: "Decision points" (what has none, and why: no
+  authenticated peer, objects decided as SDO downloads, the cyclic path,
+  exemptions, the master). OBSERVABILITY.md: "Security-relevant facts"
+  (keys, stages, delivery). ERRORS.md: the new sentinels and refusal
+  codes. API.md and docs/api regenerated (docsync).
+- Policy pinned to 1.7 (`.otfabric/policy.yaml`, docs.yml at
+  engineering v1.7.0, AGENTS.md).
+
+### Tests
+
+- Refuse-all sweeps with no effect: every sub-object of a full standard
+  dictionary over every SDO transfer type (374 transfers:
+  `sdo.TestAuthorizeRefusesEveryTransfer`) and USDO transfer type (152:
+  `usdo.TestAuthorizeRefusesEveryTransfer`); every NMT command, to the
+  node and to all nodes (`nmt.TestAuthorizeRefusesEveryCommand`,
+  `node.TestNMTAuthorizerRefuses`); every LSS configuration service
+  (`lss.TestAuthorizeRefusesEveryService`).
+- Decisions that allow, refuse with a chosen code, run after the
+  checks, panic, call `runtime.Goexit`, allow after `Close`, and call
+  `Close` (`TestAuthorizerFailures`, `TestAuthorizerLateAfterClose`,
+  `TestAuthorizerClosesServer`/`Slave` in sdo, usdo, nmt, lss); event
+  and command handlers that panic or call `runtime.Goexit` change
+  nothing; options a service cannot use fail construction
+  (`TestSlaveOnlyOptions`, `TestClientRefusesServerOptions`,
+  `node.TestServerOptionsWithoutServer`).
+- Facts from real exchanges with their keys and stages (`TestEvents`,
+  `TestEventAbortReceived` in sdo and usdo).
+- `runtime.Goexit` in a dictionary hook (sdo, usdo, node), an RPDO write
+  hook and a TPDO read hook, a state handler, the clock, and the log
+  handler: the service goes on (`TestHookGoexitKeepsServer`,
+  `TestHookGoexitKeepsNode`, `pdo.TestRPDOWriteHookGoexit`,
+  `pdo.TestTPDOReadHookGoexit`, `nmt.TestStateHandlerGoexitKeepsSlave`,
+  `pdo.TestClockGuarded`, `callback.TestLoggerGoexit`), and the
+  `internal/callback` and `internal/goid` units at full coverage.
+- Allocation budgets of the unset hot path (`sdo` and `pdo`
+  `TestUnsetPathAllocations`).
+- End to end on the virtual bus: `TestScenariosVirtual/Authorization`
+  (SDO, NMT and USDO decision points between a master and nodes; also
+  over SocketCAN where vcan0 exists).
 
 ---
-
-## vX.Y.Z` and closed by a line `---`, before running it.
 
 ## v0.6.4
 
@@ -26,6 +148,17 @@ No library code changes.
 ### Changed
 
 - Built on go-canbus v0.11.1 (was v0.11.0) (go-canbus RELEASE.md, v0.11.1).
+
+---
+
+## v0.6.3
+
+**Date:** 2026-11-15
+**Previous release:** v0.6.2
+
+### Changed
+
+- Requires go-canbus v0.11.0 (was v0.10.1). go-canopen does not use the kernel ISO-TP connection, so its behaviour is unchanged.
 
 ---
 

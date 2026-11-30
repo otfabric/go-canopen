@@ -5,7 +5,6 @@ package usdo
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"time"
 
@@ -27,6 +26,9 @@ type config struct {
 	maxSize  int
 	tproc    time.Duration
 	tunit    time.Duration
+	// authorize and events are WithAuthorizer and WithEvents (servers).
+	authorize Authorizer
+	events    func(Event)
 }
 
 func newConfig(opts []Option) config {
@@ -151,7 +153,7 @@ func Expect(nodes ...canopen.NodeID) CallOption {
 // transfer.
 func WithCallTimeout(d time.Duration) CallOption { return func(c *call) { c.timeout = d } }
 
-var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
+var discard = slog.New(slog.DiscardHandler)
 
 // sendTimeout bounds every frame a service sends on its own.
 const sendTimeout = time.Second

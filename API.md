@@ -11,9 +11,16 @@ Conventions shared by every package:
   is safe to call more than once and from several goroutines, waits for
   the service's goroutine, and may be called from the service's own
   handlers; afterwards the service's operations fail with `ErrClosed`.
-- Handlers run on the service's goroutine, one call at a time. One that
-  does not return normally is logged with its stack, and the service
-  goes on.
+- Handlers run for the service's goroutine, one call at a time (since
+  v0.7.0 on a goroutine of their own while the service's waits). One that
+  panics or calls `runtime.Goexit` is logged with its stack, and the
+  service goes on.
+- Decision points (since v0.7.0): `WithAuthorizer` of `sdo` and `usdo`
+  servers, the `nmt` slave and the `lss` slave, of the shape
+  `func(ctx, req) error` (nil allows, an error refuses), with a typed
+  fact of every decision (`WithEvents`, `WithCommandHandler`,
+  `WithDecisionHandler`). Where each runs, its context, its input and
+  what a refusal is: [SECURITY.md](SECURITY.md#decision-points).
 - Options are functional options (`WithLogger`, `WithDictionary`,
   `WithHandler`, ...). A service given `WithDictionary(d)` reads its
   parameters from the standard objects of `d` and follows their changes.
@@ -58,6 +65,8 @@ Conventions shared by every package:
 | `ReadUint`, `ReadInt`, `ReadString`, `ReadValue`, `WriteUint8/16/32`, `WriteUint`, `WriteValue` | Typed helpers |
 | `NewServer(bus, d, opts...)` | Server for a dictionary (COB-IDs from 0x1200 or defaults); `SetEnabled`, `COBIDs` |
 | Options | `WithTimeout`, `WithLogger`, `WithCOBIDs`, `WithBlockSize`, `WithCRC`, `WithMaxSize` (both); `WithBlockMode` (`BlockNever`, `BlockAlways`, `BlockAuto`), `WithBlockThreshold`, `WithProtocolSwitch`, `WithRetries` (client); `WithResetFence` (server: no answer after an NMT reset command, used by `node`); `WithFenced` (server: silent until `Fence`), `Server.Fence` (ignore requests received earlier, by receive timestamp) |
+| `WithAuthorizer(a)`, `Authorizer`, `Request` (server) | The decision point of every transfer: `Request` holds the ID, operation, transfer type, object, the complete data of a download and the COB-IDs; refused with the `canopen.AbortCode` of the error |
+| `WithEvents(h)`, `Event`, `EventKind` (server) | The facts of every transfer: decided, abort sent, abort received, completed |
 | `CRC16` | The block transfer CRC (CRC-16-CCITT) |
 | `ClientStats`, `ServerStats` | Counters |
 
@@ -71,6 +80,7 @@ Conventions shared by every package:
 | `NewHeartbeatProducer(bus, node, stateFunc, opts...)` | Heartbeat every `WithHeartbeatPeriod` or 0x1017; `SetPeriod`, `SetNodeID` |
 | `NewHeartbeatConsumer(bus, opts...)` | State of every node; supervision (`Monitor`, or 0x1016); `State`, `Status`, `Nodes`, `WaitState`, `WaitBootUp`, `Restart`; `HeartbeatEvent` (boot-up, state change, timeout, resumed) |
 | `NewGuardMaster`, `NewGuardResponder` | Node guarding and life guarding; `GuardEvent` |
+| `WithAuthorizer(a)`, `Authorizer`, `CommandRequest`; `WithCommandHandler(h)`, `CommandEvent` | The slave's decision point of every NMT command addressed to it (a refused command is discarded) and the fact of each decision; `SlaveStats.Refused` |
 | `CommandFrame`, `ParseCommand`, `ParseCommandFD`, `ErrorControlFrame`, `ParseErrorControl`, `ParseErrorControlFD`, `ToFD`, `GuardRequest`, `ConsumerEntry`, `ParseConsumerEntry` | Frame and entry codecs (the `FD` parsers also accept CAN FD frames) |
 
 ## `pdo`
@@ -110,7 +120,7 @@ Conventions shared by every package:
 | `EMCY`, `HeartbeatConsumer`, `SYNCProducer`, `TPDO(i)`, `RPDO(i)`, `MPDOProducer(i)`, `MPDOConsumer(i)`, `LSS`, `USDOServer`, `Program`, `Drive`, `Dictionary`, `SendTime` | Access to the services |
 | `SaveParameters(group)`, `RestoreDefaults(group)`, `StoredLSS` | Store and restore (0x1010, 0x1011), the LSS settings found in the store |
 | `Stats` | Counters of every service |
-| Options | `WithLogger`, `WithStateHandler`, `WithHeartbeatHandler`, `WithTimeHandler`, `WithTimePeriod`, `WithSDOServerOptions`, `WithDrive`, `WithAutoStart`, `WithStore`, `WithProgram`, `WithoutHeartbeatConsumer`, `WithLSS(lss.SlaveOption...)` (LSS slave; node-ID 0xFF starts unconfigured), `WithFD(brs)` (CANopen FD: FD PDOs, SYNC, EMCY, NMT, USDO server instead of SDO), `WithUSDOServerOptions`, `WithEMCYOptions` |
+| Options | `WithLogger`, `WithStateHandler`, `WithHeartbeatHandler`, `WithTimeHandler`, `WithTimePeriod`, `WithSDOServerOptions`, `WithDrive`, `WithAutoStart`, `WithStore`, `WithProgram`, `WithoutHeartbeatConsumer`, `WithLSS(lss.SlaveOption...)` (LSS slave; node-ID 0xFF starts unconfigured), `WithFD(brs)` (CANopen FD: FD PDOs, SYNC, EMCY, NMT, USDO server instead of SDO), `WithUSDOServerOptions`, `WithEMCYOptions`, `WithNMTAuthorizer`, `WithNMTCommandHandler`. `New` fails with `WithSDOServerOptions` on a CANopen FD node and with `WithUSDOServerOptions` on a classical one (since v0.7.0) |
 
 ## `master`
 
@@ -135,7 +145,7 @@ Conventions shared by every package:
 | Type / function | Purpose |
 |-----------------|---------|
 | `NewMaster(bus, opts...)` | `SwitchStateGlobal`, `SwitchStateSelective`, `Configure(ctx, addr, fn)`, `ConfigureNodeID`, `SetNodeID`, `SetBitTiming`, `SetBitTimingTable`, `ActivateBitTiming`, `Store`, `Inquire`, `InquireAddress`, `InquireNodeID`, `Identify`, `IdentifyNonConfigured`, `Fastscan`, `FastscanSelect`, `AssignAll` (`AssignAvoid`, `AssignMax`, `AssignStore`, `AssignFastscan`, `AssignHandler`); `WithTimeout`, `WithRetries`, `WithInhibit`, `WithFastscanTimeout`, `WithFastscanRetries` |
-| `NewSlave(bus, addr, node, opts...)` | LSS state machine of a device; `WithNodeIDHandler`, `WithResetHandler`, `WithBitTimingHandler`, `WithActivateHandler`, `WithStoreHandler`, `WithStateHandler`; `SetNodeID`, `Pending`, `State` |
+| `NewSlave(bus, addr, node, opts...)` | LSS state machine of a device; `WithNodeIDHandler`, `WithResetHandler`, `WithBitTimingHandler`, `WithActivateHandler`, `WithStoreHandler`, `WithStateHandler`, `WithAuthorizer` (`Authorizer`, `Request`: the decision point of the configuration services), `WithDecisionHandler` (`Decision`); `SetNodeID`, `Pending`, `State` |
 | `Address`, `AddressFromDictionary`, `Part`, `BitTiming`, `BitTimingFor`, `Settings`, `Command`, `Unconfigured` | The model |
 
 ## `mpdo`
@@ -152,7 +162,7 @@ Conventions shared by every package:
 | Type / function | Purpose |
 |-----------------|---------|
 | `NewClient(bus, node, opts...)` | `Upload`, `Download` (one server), `UploadMulti`, `DownloadMulti` (a group or all); per call `UseBulk`, `Expect`, `WithCallTimeout`, `WithDataType`; `WithMaxSize` (upload limit, default 1 MiB) |
-| `NewServer(bus, d, opts...)` | Serves a dictionary to every client; `SetEnabled`, `SetNodeID`, `Sessions`; `WithGroups`, `WithMaxSessions`, `WithMaxSize`, `WithProcessingTime`, `WithTProcUnit` |
+| `NewServer(bus, d, opts...)` | Serves a dictionary to every client; `SetEnabled`, `SetNodeID`, `Sessions`; `WithGroups`, `WithMaxSessions`, `WithMaxSize`, `WithProcessingTime`, `WithTProcUnit`; `WithAuthorizer` (`Authorizer`, `Request` with the claimed client node-ID), `WithEvents` (`Event`), which `NewClient` refuses |
 | `AbortCode`, `AbortError`, `FromSDO` | One-byte USDO aborts and their SDO equivalents |
 | `Message`, `Decode`, `Frame`, `Command`, `Address` | The protocol |
 

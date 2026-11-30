@@ -58,6 +58,9 @@ func NewHeartbeatProducer(bus canopen.Bus, node canopen.NodeID, state func() can
 		return nil, fmt.Errorf("nmt: heartbeat producer needs a state source")
 	}
 	p := &HeartbeatProducer{bus: bus, cfg: newConfig(opts), state: state, node: node, wake: make(chan struct{}, 1)}
+	if err := p.cfg.slaveOnly(); err != nil {
+		return nil, err
+	}
 	if d := p.cfg.dict; d != nil {
 		ms, err := d.GetUint(od.IndexProducerHeartbeat, 0)
 		if err != nil {

@@ -136,7 +136,8 @@
 // The slave runs one goroutine between Start and Close; its handlers run
 // on it, one call at a time, and must not block for long. A handler may
 // call the slave's methods, and Close, which then does not wait for the
-// goroutine the handler runs on. A handler that does not return normally
-// is logged with its stack, and the slave goes on (a request the handler
-// was to accept is refused).
+// goroutine the handler runs on. A handler that panics or calls
+// runtime.Goexit is logged with its stack, and the slave goes on (a
+// request the handler was to accept is refused). [WithAuthorizer] decides
+// the configuration services before their handlers.
 package lss

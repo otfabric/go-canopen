@@ -134,9 +134,13 @@ type hbNode struct {
 // must exist; its write hook is registered at once and refuses duplicate
 // node-IDs), [WithFD].
 func NewHeartbeatConsumer(bus canopen.Bus, opts ...Option) (*HeartbeatConsumer, error) {
+	cfg := newConfig(opts)
+	if err := cfg.slaveOnly(); err != nil {
+		return nil, err
+	}
 	c := &HeartbeatConsumer{
 		bus:      bus,
-		cfg:      newConfig(opts),
+		cfg:      cfg,
 		wake:     make(chan struct{}, 1),
 		nodes:    map[canopen.NodeID]*hbNode{},
 		explicit: map[canopen.NodeID]time.Duration{},

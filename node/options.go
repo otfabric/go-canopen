@@ -3,7 +3,6 @@
 package node
 
 import (
-	"io"
 	"log/slog"
 	"time"
 
@@ -40,10 +39,12 @@ type config struct {
 	fd, brs   bool
 	usdoOpts  []usdo.Option
 	emcyOpts  []emcy.Option
+	nmtAuth   nmt.Authorizer
+	onCommand func(nmt.CommandEvent)
 }
 
 func newConfig(opts []Option) config {
-	c := config{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	c := config{log: slog.New(slog.DiscardHandler)}
 	for _, o := range opts {
 		o(&c)
 	}

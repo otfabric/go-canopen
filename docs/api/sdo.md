@@ -53,6 +53,8 @@ Segmented transfers carry no checksum: CiA 301 relies on the CAN CRC. A corrupte
 
 The client's timeout bounds the wait for each response; the server's bounds the pause between requests of a transfer, and aborts it with [canopen.AbortTimeout](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortTimeout). With [WithRetries](#func-withretries) the client repeats a transfer after its own timeout and after a server's timeout abort (the server times out first when a request was lost). The client keeps one subscription for its lifetime; it discards stale messages before each transfer and resubscribes after a failed one.
 
+A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)). The dictionary's hooks and watchers run on a goroutine of their own while the server waits: one that panics or calls runtime.Goexit aborts its transfer with canopen.AbortGeneral, and the server goes on. An SDO request names no client: its COB-ID is all the server knows of the sender.
+
 ## Constants
 
 ```go
@@ -105,6 +107,14 @@ func CRC16(data []byte) uint16
 CRC16 returns the CRC of block transfers (CiA 301 7.2.4.3.16): CRC-16-CCITT, polynomial 0x1021, initial value 0, no reflection, no final XOR (also known as CRC-16/XMODEM).
 
 ## Types
+
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, req Request) error
+```
+
+An Authorizer decides an SDO transfer before the server accesses its dictionary: nil allows, an error refuses ([WithAuthorizer](#func-withauthorizer)).
 
 ### type BlockMode
 
@@ -358,6 +368,93 @@ type ClientStats struct {
 
 ClientStats counts what a [Client](#type-client) did.
 
+### type Event
+
+```go
+type Event struct {
+	Kind EventKind
+	// ID is the transfer's [Request.ID]; 0 for a message outside a
+	// transfer (an unknown command while idle).
+	ID       uint64
+	Op       Operation    // 0 outside a transfer
+	Transfer TransferType // 0 outside a transfer
+	Index    uint16
+	SubIndex uint8
+	Code     canopen.AbortCode
+	Err      error
+}
+```
+
+Event is a security-relevant fact of a [Server](#type-server) ([WithEvents](#func-withevents)).
+
+### type EventKind
+
+```go
+type EventKind uint8
+```
+
+EventKind is the kind of an [Event](#type-event).
+
+```go
+const (
+	// EventDecided: the Authorizer returned. Code is 0 when it allowed,
+	// else the abort code the server answers with; Err is what it
+	// returned (or [canopen.ErrDecisionFailed], [canopen.ErrLateDecision]).
+	// The answer is not sent yet.
+	EventDecided EventKind = iota + 1
+	// EventAbortSent: the server handed an abort to the bus, which
+	// accepted it (a refusal by the Authorizer or the dictionary, a
+	// protocol error, a limit, a timeout). Code is the abort code; Err,
+	// when the bus refused the frame, is the error, and the client got
+	// nothing.
+	EventAbortSent
+	// EventAbortReceived: the client aborted the transfer. Code is the
+	// abort code it sent.
+	EventAbortReceived
+	// EventCompleted: the transfer ended successfully. For a download the
+	// dictionary write returned (its hooks and watchers ran) and the
+	// confirmation was handed to the bus; for an upload the last data was
+	// handed to the bus or, in a block upload, the client confirmed the
+	// end. Whether the client received the confirmation is not known.
+	EventCompleted
+)
+```
+
+Event kinds. Each names the stage it reports.
+
+#### func (EventKind) String
+
+```go
+func (k EventKind) String() string
+```
+
+String names the kind.
+
+### type Operation
+
+```go
+type Operation uint8
+```
+
+Operation is what an SDO transfer does to the server's dictionary.
+
+```go
+const (
+	OpUpload   Operation = iota + 1 // the client reads a sub-object
+	OpDownload                      // the client writes a sub-object
+)
+```
+
+Operations.
+
+#### func (Operation) String
+
+```go
+func (o Operation) String() string
+```
+
+String names the operation.
+
 ### type Option
 
 ```go
@@ -416,6 +513,32 @@ func WithTimeout(d time.Duration) Option
 ```
 
 WithTimeout sets the client's response timeout and the server's inactivity timeout (default DefaultTimeout). During a block transfer the receiving side repeats its last acknowledgement after a quarter of it without traffic.
+
+### type Request
+
+```go
+type Request struct {
+	// ID identifies the transfer: unique among the transfers of every
+	// server of the process, from 1. The [Event]s of the transfer carry
+	// it.
+	ID       uint64
+	Op       Operation
+	Transfer TransferType
+	Index    uint16
+	SubIndex uint8
+	// Data is, for a download, the complete data to be written, after
+	// the access, length and limit checks of the dictionary passed; nil
+	// for an upload. It is borrowed: valid until the Authorizer returns,
+	// and not to be modified.
+	Data []byte
+	// ClientToServer and ServerToClient are the COB-IDs of the channel.
+	ClientToServer, ServerToClient canopen.COBID
+}
+```
+
+Request is an SDO transfer a [Server](#type-server) asks its [Authorizer](#type-authorizer) about. It is a description: changing it changes nothing the server does.
+
+CAN carries no sender: a frame carries only its COB-ID, which any node on the bus can send. ClientToServer is the channel the request arrived on, not the identity of a client, and nothing in a Request is authenticated.
 
 ### type Server
 
@@ -510,6 +633,26 @@ type ServerOption interface {
 
 ServerOption configures a [Server](#type-server).
 
+#### func WithAuthorizer
+
+```go
+func WithAuthorizer(a Authorizer) ServerOption
+```
+
+WithAuthorizer makes the server ask a before every transfer accesses its dictionary: an upload (normal or block) after the object was found readable, before the read and its hooks; a download (expedited, segmented or block) once its data is complete and has passed the access, length and limit checks, before the write, its hooks and watchers, and so before every effect the write has (a store at 0x1010, a COB-ID or PDO parameter that re-routes the node, a cleared error field at 0x1003, a program download). nil allows, an error refuses, and the client receives an abort: the [canopen.AbortCode](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortCode) in the error's chain (for example [canopen.AbortReadOnly](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortReadOnly), [canopen.AbortLocalControl](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortLocalControl), [canopen.AbortDeviceState](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortDeviceState)), else [canopen.AbortUnsupported](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortUnsupported).
+
+a is supplemental: it runs after the checks CiA 301 and the dictionary make and can only refuse what they allow. It grants one transfer.
+
+a runs on a goroutine of its own while the server's goroutine waits: meanwhile the server answers nothing and the channel's transfer is held. Its context ends at the server's timeout ([WithTimeout](#func-withtimeout)) and at [Server.Close](#func-server-close). A decision that allows after that refuses ([canopen.ErrLateDecision](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrLateDecision), answered with [canopen.AbortTimeout](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortTimeout)); one that panics or calls runtime.Goexit refuses ([canopen.ErrDecisionFailed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrDecisionFailed), [canopen.AbortGeneral](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortGeneral)) and the server goes on. a may call [Server.Close](#func-server-close), which then does not wait for the server's goroutine; the transfer is refused.
+
+#### func WithEvents
+
+```go
+func WithEvents(h func(Event)) ServerOption
+```
+
+WithEvents makes the server report its \[Event]s to h, synchronously on the server's goroutine (h runs on a goroutine of its own while the server waits, so it must return at once). Nothing is queued or dropped. A panic or runtime.Goexit in h is logged and changes nothing the server does; h gets a copy.
+
 #### func WithFenced
 
 ```go
@@ -548,3 +691,37 @@ type ServerStats struct {
 ```
 
 ServerStats counts what a [Server](#type-server) did.
+
+### type TransferType
+
+```go
+type TransferType uint8
+```
+
+TransferType is the transfer the client asked for.
+
+```go
+const (
+	// TransferExpedited is a download of 1..4 bytes in the initiate
+	// request.
+	TransferExpedited TransferType = iota + 1
+	// TransferSegmented is a segmented download, or a normal upload: the
+	// client's request does not say which the server answers with
+	// (expedited for 1..4 bytes, else segmented).
+	TransferSegmented
+	// TransferBlock is a block download or a block upload (also one the
+	// server answers with a normal upload, below the client's protocol
+	// switch threshold).
+	TransferBlock
+)
+```
+
+Transfer types (CiA 301 7.2.4.3).
+
+#### func (TransferType) String
+
+```go
+func (t TransferType) String() string
+```
+
+String names the transfer type.

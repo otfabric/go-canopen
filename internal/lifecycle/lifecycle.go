@@ -43,6 +43,8 @@ type Service struct {
 
 	once   sync.Once
 	closed chan struct{} // closed by the first Close
+	ctx    context.Context
+	end    context.CancelFunc // ends ctx, at the first Close
 	stop   sync.Once
 }
 
@@ -50,14 +52,29 @@ type Service struct {
 // not the service was started: what waits on behalf of the service (a
 // transfer waiting for a response) ends with it.
 func (s *Service) Done() <-chan struct{} {
-	s.once.Do(func() { s.closed = make(chan struct{}) })
+	s.init()
 	return s.closed
+}
+
+// Context returns a context that ends when Close is called, whether or
+// not the service was started: the context of a decision the service
+// asks the application for.
+func (s *Service) Context() context.Context {
+	s.init()
+	return s.ctx
+}
+
+func (s *Service) init() {
+	s.once.Do(func() {
+		s.closed = make(chan struct{})
+		s.ctx, s.end = context.WithCancel(context.Background())
+	})
 }
 
 // markClosed closes the channel of Done.
 func (s *Service) markClosed() {
-	s.Done()
-	s.stop.Do(func() { close(s.closed) })
+	s.init()
+	s.stop.Do(func() { close(s.closed); s.end() })
 }
 
 // Start runs setup with the service context and, when it succeeds, the

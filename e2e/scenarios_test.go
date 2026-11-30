@@ -45,6 +45,7 @@ var scenarios = []struct {
 	{"SyncWindow", runSyncWindow},
 	{"StoreRestart", runStoreRestart},
 	{"ProgramDownload", runProgramDownload},
+	{"Authorization", runAuthorization},
 }
 
 // newMaster starts a master on a new bus.

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -31,16 +32,28 @@ const (
 type machine struct {
 	d *od.Dictionary
 	// guard, when set, runs the dictionary accesses, which call the
-	// application's hooks and watchers: it stops one that does not
-	// return normally (the access then fails with AbortGeneral).
-	guard   func(access func())
-	out     func(frame)
-	maxSize int
-	blkSize uint8 // block size asked for in block downloads
-	crcOK   bool  // the server supports the CRC
-	st      *serverStats
+	// application's hooks and watchers: it reports whether the access
+	// returned normally (else it fails with AbortGeneral).
+	guard func(callback.Caller) bool
+	acc   access // the dictionary access in progress
+	g     callback.Guard
+	out   func(frame) error
+	// decide, when set, is the Authorizer of the server: it decides a
+	// transfer before the dictionary is accessed (WithAuthorizer).
+	decide func(Request) error
+	// event, when set, reports the server's facts (WithEvents).
+	event func(Event)
+	// c2s and s2c are the COB-IDs of the channel, for the Requests.
+	c2s, s2c canopen.COBID
+	maxSize  int
+	blkSize  uint8 // block size asked for in block downloads
+	crcOK    bool  // the server supports the CRC
+	st       *serverStats
 
 	state  serverState
+	id     uint64       // the transfer's Request.ID; 0 when idle
+	op     Operation    // the transfer's operation
+	xfer   TransferType // the transfer type the client asked for
 	index  uint16
 	sub    uint8
 	toggle byte
@@ -70,20 +83,49 @@ func (m *machine) receiving() bool {
 
 func (m *machine) reset() {
 	m.state = stIdle
+	m.id, m.op, m.xfer = 0, 0, 0
 	m.buf = nil
 	m.toggle, m.seq, m.pos, m.blockStart, m.size, m.sized = 0, 0, 0, 0, 0, false
 }
 
 func (m *machine) send(f frame) {
 	m.last = f
-	m.out(f)
+	_ = m.out(f)
+}
+
+// emit reports an event of the current transfer.
+func (m *machine) emit(kind EventKind, code canopen.AbortCode, err error) {
+	if m.event != nil {
+		m.event(Event{Kind: kind, ID: m.id, Op: m.op, Transfer: m.xfer, Index: m.index, SubIndex: m.sub, Code: code, Err: err})
+	}
+}
+
+// completed counts a transfer that ended successfully and reports it.
+func (m *machine) completed() {
+	if m.op == OpDownload {
+		m.st.downloads.Add(1)
+	} else {
+		m.st.uploads.Add(1)
+	}
+	m.emit(EventCompleted, 0, nil)
+}
+
+// aborted counts an abort the client sent and ends the transfer.
+func (m *machine) aborted(f frame) {
+	m.st.abortsReceived.Add(1)
+	m.emit(EventAbortReceived, canopen.AbortCode(f.u32()), nil)
+	m.reset()
 }
 
 // abort sends an abort for the current transfer (or the given object)
 // and ends it.
 func (m *machine) abort(index uint16, sub uint8, code canopen.AbortCode) {
 	m.st.abortsSent.Add(1)
-	m.out(abortFrame(index, sub, code))
+	err := m.out(abortFrame(index, sub, code))
+	if m.event != nil {
+		ev := Event{Kind: EventAbortSent, ID: m.id, Op: m.op, Transfer: m.xfer, Index: index, SubIndex: sub, Code: code, Err: err}
+		m.event(ev)
+	}
 	m.reset()
 }
 
@@ -111,7 +153,7 @@ func (m *machine) reack() {
 		m.seq = 0
 		return
 	}
-	m.out(m.last)
+	_ = m.out(m.last) // a repetition: the bus's error changes nothing
 }
 
 // isInitiate reports whether byte 0 starts a new transfer.
@@ -140,8 +182,7 @@ func (m *machine) handle(f frame) bool {
 	}
 	if f.cs() == csAbort {
 		if m.active() {
-			m.st.abortsReceived.Add(1)
-			m.reset()
+			m.aborted(f)
 		} else {
 			m.st.ignored.Add(1)
 		}
@@ -183,15 +224,15 @@ func (m *machine) handle(f frame) bool {
 	case stBlockUploadEnd:
 		switch f[0] & blkMask {
 		case ccsBlockUpload<<5 | blkEnd:
-			m.st.uploads.Add(1)
 			m.st.bytesUp.Add(uint64(len(m.buf)))
+			m.completed()
 			m.reset()
 			return true
 		case ccsBlockUpload<<5 | blkAck:
 			// The client repeats its last acknowledgement: the end
 			// message was lost.
 			if f[1] == m.seq {
-				m.out(m.last)
+				_ = m.out(m.last) // a repetition, as in reack
 			}
 			m.st.ignored.Add(1)
 			return false
@@ -212,9 +253,14 @@ func (m *machine) handle(f frame) bool {
 // initiate starts a transfer.
 func (m *machine) initiate(f frame) bool {
 	m.index, m.sub = f.mux()
+	m.id = transferIDs.Add(1)
 	b0 := f[0]
 	switch b0 >> 5 {
 	case ccsInitiateDownload:
+		m.op, m.xfer = OpDownload, TransferSegmented
+		if b0&2 != 0 {
+			m.xfer = TransferExpedited
+		}
 		v := m.writable()
 		if v == nil {
 			return false
@@ -235,6 +281,7 @@ func (m *machine) initiate(f frame) bool {
 		m.send(muxFrame(scsInitiateDownload<<5, m.index, m.sub, 0))
 		return true
 	case ccsInitiateUpload:
+		m.op, m.xfer = OpUpload, TransferSegmented
 		data, ok := m.read()
 		if !ok {
 			return false
@@ -242,6 +289,7 @@ func (m *machine) initiate(f frame) bool {
 		m.startUpload(data)
 		return true
 	case ccsBlockUpload:
+		m.op, m.xfer = OpUpload, TransferBlock
 		blk, pst := f[4], f[5]
 		if blk < 1 || blk > MaxBlockSize {
 			m.abortCurrent(canopen.AbortBlockSize)
@@ -267,6 +315,7 @@ func (m *machine) initiate(f frame) bool {
 		m.send(muxFrame(scsBlockUpload<<5|m.crcBit()|2, m.index, m.sub, size))
 		return true
 	default: // ccsBlockDownload
+		m.op, m.xfer = OpDownload, TransferBlock
 		if m.writable() == nil || !m.initDownloadSize(b0&2 != 0, f.u32()) {
 			return false
 		}
@@ -314,27 +363,50 @@ func (m *machine) initDownloadSize(sized bool, size uint32) bool {
 	return true
 }
 
-// dictRead is a remote read of the object of the transfer.
-func (m *machine) dictRead() (data []byte, err error) {
-	if m.guard == nil {
-		return m.d.Read(m.index, m.sub)
+// access is a dictionary access of the transfer as a callback.Caller,
+// kept in the machine so that guarding it allocates nothing.
+type access struct {
+	m     *machine
+	write bool
+	data  []byte // written, or read
+	err   error
+}
+
+func (a *access) Call() {
+	if a.write {
+		a.err = a.m.d.Write(a.m.index, a.m.sub, a.data)
+	} else {
+		a.data, a.err = a.m.d.Read(a.m.index, a.m.sub)
 	}
-	err = canopen.AbortGeneral
-	m.guard(func() { data, err = m.d.Read(m.index, m.sub) })
+}
+
+// do runs the access, guarded when the machine has a guard.
+func (m *machine) do(write bool, data []byte) ([]byte, error) {
+	a := &m.acc
+	a.m, a.write, a.data, a.err = m, write, data, nil
+	if m.guard == nil {
+		a.Call()
+	} else if !m.guard(a) {
+		a.data, a.err = nil, canopen.AbortGeneral
+	}
+	data, err := a.data, a.err
+	a.data, a.err = nil, nil
 	return data, err
 }
 
+// dictRead is a remote read of the object of the transfer.
+func (m *machine) dictRead() ([]byte, error) { return m.do(false, nil) }
+
 // dictWrite is a remote write of the object of the transfer.
-func (m *machine) dictWrite(data []byte) (err error) {
-	if m.guard == nil {
-		return m.d.Write(m.index, m.sub, data)
-	}
-	err = canopen.AbortGeneral
-	m.guard(func() { err = m.d.Write(m.index, m.sub, data) })
+func (m *machine) dictWrite(data []byte) error {
+	_, err := m.do(true, data)
 	return err
 }
 
 func (m *machine) read() ([]byte, bool) {
+	if m.decide != nil && !m.authorized(nil) {
+		return nil, false
+	}
 	data, err := m.dictRead()
 	if err != nil {
 		m.abortCurrent(abortCodeOf(err))
@@ -346,14 +418,62 @@ func (m *machine) read() ([]byte, bool) {
 // store writes downloaded data and confirms (expedited and segmented
 // download, whose confirmation is the initiate response).
 func (m *machine) store(data []byte) bool {
+	if !m.write(data) {
+		return false
+	}
+	m.st.bytesDown.Add(uint64(len(data)))
+	m.send(muxFrame(scsInitiateDownload<<5, m.index, m.sub, 0))
+	m.completed()
+	m.reset()
+	return true
+}
+
+// write writes the complete data of a download, after the Authorizer
+// allowed it, and aborts otherwise.
+func (m *machine) write(data []byte) bool {
+	if m.decide != nil && !m.authorized(data) {
+		return false
+	}
 	if err := m.dictWrite(data); err != nil {
 		m.abortCurrent(abortCodeOf(err))
 		return false
 	}
-	m.st.downloads.Add(1)
-	m.st.bytesDown.Add(uint64(len(data)))
-	m.send(muxFrame(scsInitiateDownload<<5, m.index, m.sub, 0))
-	m.reset()
+	return true
+}
+
+// authorized asks the Authorizer about the transfer, after the checks
+// of the dictionary: for an upload that the object exists and is
+// readable, for a download (data) that it exists and data fits its
+// type, size and limits (the initiation checked that it is writable). A
+// refusal is aborted.
+func (m *machine) authorized(data []byte) bool {
+	v, err := m.d.Variable(m.index, m.sub)
+	switch {
+	case err != nil:
+		m.abortCurrent(abortCodeOf(err))
+		return false
+	case m.op == OpUpload && !v.Access.Readable():
+		m.abortCurrent(canopen.AbortWriteOnly)
+		return false
+	}
+	if m.op == OpDownload {
+		if err := od.Validate(v, data); err != nil {
+			m.abortCurrent(abortCodeOf(err))
+			return false
+		}
+	} else {
+		data = nil
+	}
+	err = m.decide(Request{ID: m.id, Op: m.op, Transfer: m.xfer, Index: m.index, SubIndex: m.sub, Data: data, ClientToServer: m.c2s, ServerToClient: m.s2c})
+	var code canopen.AbortCode
+	if err != nil {
+		code = refusal(err)
+	}
+	m.emit(EventDecided, code, err)
+	if err != nil {
+		m.abortCurrent(code)
+		return false
+	}
 	return true
 }
 
@@ -363,9 +483,9 @@ func (m *machine) startUpload(data []byte) {
 	if n := len(data); n >= 1 && n <= 4 {
 		f := muxFrame(scsInitiateUpload<<5|byte(4-n)<<2|3, m.index, m.sub, 0)
 		copy(f[4:], data)
-		m.st.uploads.Add(1)
 		m.st.bytesUp.Add(uint64(n))
 		m.send(f)
+		m.completed()
 		m.reset()
 		return
 	}
@@ -394,9 +514,9 @@ func (m *machine) uploadSegment(f frame) bool {
 	m.toggle ^= 1
 	if end >= len(m.buf) {
 		r[0] |= 1
-		m.st.uploads.Add(1)
 		m.st.bytesUp.Add(uint64(len(m.buf)))
 		m.send(r)
+		m.completed()
 		m.reset()
 		return true
 	}
@@ -446,13 +566,12 @@ func (m *machine) downloadSegment(f frame) bool {
 	if !m.checkSize(len(m.buf)) {
 		return false
 	}
-	if err := m.dictWrite(m.buf); err != nil {
-		m.abortCurrent(abortCodeOf(err))
+	if !m.write(m.buf) {
 		return false
 	}
-	m.st.downloads.Add(1)
 	m.st.bytesDown.Add(uint64(len(m.buf)))
 	m.send(frame{scsDownloadSegment<<5 | t<<4})
+	m.completed()
 	m.reset()
 	return true
 }
@@ -462,8 +581,7 @@ func (m *machine) downloadSegment(f frame) bool {
 // acknowledgement tells the client where to resume.
 func (m *machine) blockSegment(f frame) bool {
 	if f.isAbort() {
-		m.st.abortsReceived.Add(1)
-		m.reset()
+		m.aborted(f)
 		return false
 	}
 	if len(m.buf) == 0 && m.seq == 0 && f[0]&blkMask == ccsBlockDownload<<5|blkEnd {
@@ -503,8 +621,7 @@ func (m *machine) blockSegment(f frame) bool {
 // last block look like arbitrary commands.
 func (m *machine) blockDownloadEnd(f frame) bool {
 	if f.isAbort() {
-		m.st.abortsReceived.Add(1)
-		m.reset()
+		m.aborted(f)
 		return false
 	}
 	if f[0]&blkMask != ccsBlockDownload<<5|blkEnd {
@@ -528,14 +645,13 @@ func (m *machine) blockDownloadEnd(f frame) bool {
 		m.abortCurrent(canopen.AbortCRC)
 		return false
 	}
-	if err := m.dictWrite(data); err != nil {
-		m.abortCurrent(abortCodeOf(err))
+	if !m.write(data) {
 		return false
 	}
-	m.st.downloads.Add(1)
 	m.st.blocks.Add(1)
 	m.st.bytesDown.Add(uint64(len(data)))
 	m.send(frame{scsBlockDownload<<5 | blkEnd})
+	m.completed()
 	m.reset()
 	return true
 }
