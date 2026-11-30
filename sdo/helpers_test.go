@@ -232,7 +232,7 @@ func script(t testing.TB, bus *canbus.Bus, respond func(req frame) []frame) *[]f
 // recorder collects the frames a machine sends.
 type recorder struct{ out []frame }
 
-func (r *recorder) send(f frame) { r.out = append(r.out, f) }
+func (r *recorder) send(f frame) error { r.out = append(r.out, f); return nil }
 
 func (r *recorder) take() []frame {
 	o := r.out

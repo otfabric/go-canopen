@@ -27,4 +27,15 @@ var (
 
 	// ErrBusy reports a service that is already running a transfer.
 	ErrBusy = errors.New("canopen: busy")
+
+	// ErrDecisionFailed reports a decision of the application (an
+	// Authorizer of package sdo, usdo, nmt or lss) that did not return
+	// normally: it panicked or called runtime.Goexit. The operation it was
+	// to decide is refused.
+	ErrDecisionFailed = errors.New("canopen: decision did not return normally")
+
+	// ErrLateDecision reports a decision that allowed after the context
+	// the library gave it had ended (its deadline, or the Close of the
+	// service). The operation is refused.
+	ErrLateDecision = errors.New("canopen: decision returned after its context ended")
 )

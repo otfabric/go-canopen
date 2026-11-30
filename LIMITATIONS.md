@@ -242,6 +242,82 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   communication (each supervised node waits for its first heartbeat
   again); a node lost before the reset is no longer reported as lost and
   its resumption is not reported.
+- Since v0.7.0 the application code a service calls (handlers, hooks,
+  watchers, decisions) runs on a goroutine of its own while the service
+  waits, so that one calling `runtime.Goexit` does not end the service:
+  each such call costs a goroutine hand-off (microseconds, scheduler
+  dependent; an expedited SDO round trip on the virtual bus takes about
+  twice as long with a hook on the object as without). A PDO makes one
+  per received or transmitted PDO for all its mapped objects, an SDO,
+  USDO or MPDO server one per dictionary access, each only when the
+  access runs a hook or watcher of the application: the library's own
+  watchers (those of the PDOs, heartbeat, SYNC, TIME and EMCY services)
+  do not count, and an access without one runs on the service's
+  goroutine as in v0.6.4 (`sdo` and `pdo` `TestUnsetPathAllocations`).
+  Whether an access runs the application's code is decided from the
+  hooks and watchers registered when it starts: a hook or watcher
+  registered while the access is in progress may run on the service's
+  goroutine for that access (a panic is still stopped and logged; a
+  `runtime.Goexit` would end the service). A node passes a received
+  SYNC to its PDOs on the SYNC consumer's goroutine, without a hand-off
+  (the PDOs' dictionary accesses are guarded where they are made), so
+  that the synchronous window of the SYNC is in force when the next
+  RPDO is received.
+
+## Decision points
+
+SECURITY.md ("Decision points") documents the four decision points
+(SDO, USDO, NMT, LSS). What has none, and why:
+
+- **No authenticated peer, anywhere.** CAN frames carry no sender
+  (SECURITY.md, "No peer identity"): every decision is about the
+  operation and the identity the peer claims, never an authenticated
+  principal. go-canbus, the layer below, has no security capability to
+  offer: its receive filters select frames by identifier, which
+  identifies no sender.
+- **Objects with a special effect are SDO downloads.** Store and restore
+  parameters (0x1010, 0x1011, the "save" and "load" signatures), the
+  COB-IDs of SYNC (0x1005) and EMCY (0x1014), the error history (0x1003,
+  cleared by writing 0), the PDO communication and mapping parameters
+  (0x1400..0x1BFF) and the other objects are decided by the SDO (or USDO)
+  Authorizer on their index and sub-index, like any other object. There
+  is no decision point per object beside it; the dictionary's write
+  hooks (`od.OnWrite`) remain the place for the application's own checks
+  of a value. The node-ID and the bit timing change by LSS (decided by
+  the LSS Authorizer) or by the application.
+- **The cyclic path decides nothing per frame.** RPDOs, MPDOs, SYNC,
+  TIME, heartbeat and node guarding, and TPDOs sent on a remote request
+  (transmission types 252 and 253) call no decision point: a decision per
+  frame would put application code on a path bounded by the SYNC period
+  and the bus's frame rate, and could not tell one sender from another.
+  What they do was decided when they were configured (the PDO
+  parameters, written by SDO and so decided by the SDO Authorizer) and
+  when the node entered Operational (an NMT start, decided by the NMT
+  Authorizer). Per frame they apply that configuration and report what
+  they detect: `pdo.RPDOStats` short, long, outsideWindow (after the SYNC
+  window) and writeErrors; `syncobj.ConsumerStats` lengthErrors and
+  counterErrors (a SYNC counter that does not follow); a frame on a
+  COB-ID no service is configured for is not received at all. A second
+  sender on a PDO's COB-ID is not detectable.
+- **Exemptions.** NMT commands for other nodes and malformed NMT frames
+  are not asked about (they are not executed); an unconfigured node
+  executes only resets, and asks about those. LSS switch state (global
+  and selective), Fastscan, identify and inquire services are not asked
+  about: they change only the LSS state or answer with the slave's
+  identity, as CiA 305 requires of whoever asks. A node guarding request
+  is answered as CiA 301 requires.
+- **The master decides nothing a peer asks.** It executes no operation
+  a node requests: emergencies, heartbeats, boot-up messages and SDO
+  responses are facts it reports (`master.Event`, `Stats`). A boot-up
+  message, also one sent by another node in its name, starts the CiA 302
+  boot procedure of that node when 0x1F80 and 0x1F81 configure one; the
+  application chooses that by the configuration and sees each boot-up
+  (`EventBootUp`) and result, but cannot refuse a single procedure. What
+  the master sends is what the application calls: there is no table of
+  allowed operations, which the application enforces at its own calls.
+- **NMT has no refusal on the wire.** A refused command is discarded; the
+  master learns of it only from the state the heartbeat or node guarding
+  reports.
 
 ## EDS and DCF (CiA 306)
 

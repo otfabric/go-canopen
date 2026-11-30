@@ -50,14 +50,14 @@ that `Start` or reset is in progress (it must not start another).
 
 `Stats()` returns a snapshot. Counters only grow, except a node's SDO
 server counters, which restart when the server is renewed at an NMT
-reset.
+reset (and after a reset the NMT Authorizer refused).
 
 | Service | Stats type | Counters |
 |---------|------------|----------|
 | SDO client | `sdo.ClientStats` | uploads, downloads, blockTransfers, bytesUploaded, bytesDownloaded, failed, abortsSent, abortsReceived, timeouts, retries, reacks, ignored |
 | SDO server | `sdo.ServerStats` | requests, uploads, downloads, blockTransfers, protocolSwitch, bytesUploaded, bytesDownloaded, abortsSent, abortsReceived, timeouts, restarts, reacks, ignored |
 | NMT master | `nmt.MasterStats` | sent |
-| NMT slave | `nmt.SlaveStats` | commands, ignored, invalid, bootUps, resets |
+| NMT slave | `nmt.SlaveStats` | commands (addressed to the node), refused (by `WithAuthorizer`), ignored, invalid, bootUps, resets |
 | Heartbeat producer | `nmt.HeartbeatProducerStats` | sent, skipped (Initialising), errors |
 | Heartbeat consumer | `nmt.HeartbeatConsumerStats` | received, invalid, bootUps, timeouts |
 | Guard master / responder | `nmt.GuardStats` | requests, responses, missed, toggleErrors, timeouts, errors |
@@ -98,6 +98,35 @@ queue (`master.WithEventQueue`, default `master.DefaultEventQueue` =
 4096); when it is full the oldest of them is dropped and counted in
 `Stats().EventsDropped`. The results of the master's own processes and
 supervision events (loss, resumption) are never dropped.
+
+## Security-relevant facts
+
+Since v0.7.0 the decision points (SECURITY.md) and the servers that run
+them report their facts as typed values, each naming the stage it
+reports and keyed by the identifier of the operation (`ID`, unique in
+the process from 1; the request the decision point was asked about
+carries the same one):
+
+| Source | Option | Fact | Stages |
+|--------|--------|------|--------|
+| `sdo.Server` | `sdo.WithEvents` | `sdo.Event` (kind, ID, operation, transfer type, object, abort code, error) | `EventDecided` (the Authorizer returned; the answer is not sent yet), `EventAbortSent` (an abort handed to the bus, for a refusal, a protocol error, a limit or a timeout; `Err` is the bus's error when it failed), `EventAbortReceived` (the client aborted), `EventCompleted` (a download written and its confirmation handed to the bus; an upload's last data handed to the bus) |
+| `usdo.Server` | `usdo.WithEvents` | `usdo.Event` (kind, ID, operation, claimed client, session, object, abort code, error) | as `sdo.Event` |
+| `nmt.Slave` (a node: `node.WithNMTCommandHandler`) | `nmt.WithCommandHandler` | `nmt.CommandEvent` (the `CommandRequest`, refused, error) | decided, before the command is executed; the state handler reports the state change, the reset handler the reset |
+| `lss.Slave` | `lss.WithDecisionHandler` | `lss.Decision` (the `Request`, refused, error, the error code of the response) | decided and handled, before the response is sent |
+
+None of them reports that a peer received an answer: CAN has no
+acknowledgement a node sees beyond the frame's ACK slot. A server that
+cannot send reports the bus's error in `Err`. The facts are delivered
+synchronously on the service's goroutine (the consumer runs on a
+goroutine of its own while the service waits, and must return at once):
+nothing is queued or dropped, and a consumer that panics or calls
+`runtime.Goexit` is logged and changes nothing the service does. An
+application that forwards facts elsewhere owns the queue. With no
+decision point and no consumer configured, nothing is built: the
+allocation budgets of the SDO server's transfer (`sdo.TestUnsetPathAllocations`)
+and of a PDO (`pdo.TestUnsetPathAllocations`) are pinned, measured with
+Go 1.27. On the cyclic path the facts are counters (LIMITATIONS.md,
+"Decision points").
 
 ## On the wire
 

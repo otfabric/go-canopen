@@ -19,7 +19,7 @@ Error control:
   - [HeartbeatConsumer](#type-heartbeatconsumer) tracks the state of every node, supervises the configured ones (explicitly, or from the consumer heartbeat time entries of 0x1016) and reports boot-ups, state changes, timeouts (once per loss) and resumption. [HeartbeatConsumer.WaitState](#func-heartbeatconsumer-waitstate) and [HeartbeatConsumer.WaitBootUp](#func-heartbeatconsumer-waitbootup) help an NMT master sequence its commands.
   - [GuardMaster](#type-guardmaster) and [GuardResponder](#type-guardresponder) implement the legacy node guarding and life guarding protocol (remote frames with a toggling state response).
 
-Every long-running service has Start, which subscribes before it returns so that no frame is missed afterwards, and Close, which stops it and waits for its goroutine; Close is safe to call more than once and from several goroutines. Callbacks (handler options) run on the service's goroutine, one call at a time (the state, reset and boot-up handlers of a [Slave](#type-slave) on the goroutine that caused the change), and must not block for long. A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that does not return normally is logged with its stack ("callback did not return normally"), and the service goes on. Services configured [WithDictionary](#func-withdictionary) read their parameters from the standard objects and follow writes of them, as an SDO server makes them, while running.
+Every long-running service has Start, which subscribes before it returns so that no frame is missed afterwards, and Close, which stops it and waits for its goroutine; Close is safe to call more than once and from several goroutines. Callbacks (handler options) run on the service's goroutine, one call at a time (the state, reset and boot-up handlers of a [Slave](#type-slave) on the goroutine that caused the change), and must not block for long. A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that panics or calls runtime.Goexit (it runs on a goroutine of its own while the service waits) is logged with its stack ("callback did not return normally"), and the service goes on. A [Slave](#type-slave) asks the application about every command addressed to it before executing it ([WithAuthorizer](#func-withauthorizer); a refused command is discarded, as NMT has no response) and reports each decision ([WithCommandHandler](#func-withcommandhandler)). Services configured [WithDictionary](#func-withdictionary) read their parameters from the standard objects and follow writes of them, as an SDO server makes them, while running.
 
 ## Constants
 
@@ -123,6 +123,50 @@ func ToFD(f canbus.Frame, brs bool) canbus.Frame
 ToFD returns f (a classical data frame of this package: NMT command, boot-up or heartbeat) as a CAN FD frame with the same identifier and data, with bit rate switching when brs is true: the form CANopen FD (CiA 1301) sends it in.
 
 ## Types
+
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, cmd CommandRequest) error
+```
+
+An Authorizer decides an NMT command addressed to a [Slave](#type-slave) before the slave executes it: nil allows, an error refuses ([WithAuthorizer](#func-withauthorizer)).
+
+### type CommandEvent
+
+```go
+type CommandEvent struct {
+	CommandRequest
+	// Refused reports that the command is discarded; Err is what the
+	// Authorizer returned (or wraps [canopen.ErrDecisionFailed] or
+	// [canopen.ErrLateDecision]).
+	Refused bool
+	Err     error
+}
+```
+
+CommandEvent is the decision about an NMT command addressed to a [Slave](#type-slave) ([WithCommandHandler](#func-withcommandhandler)): it reports that the command was decided, not that the state change or reset it asks for was done (the state handler reports that).
+
+### type CommandRequest
+
+```go
+type CommandRequest struct {
+	// ID identifies the command: unique among the commands every slave of
+	// the process received, from 1. Its [CommandEvent] carries it.
+	ID      uint64
+	Command canopen.NMTCommand
+	// Node is the node-ID the frame addressed: the slave's own, or 0 for
+	// all nodes.
+	Node canopen.NodeID
+	// Time is the frame's receive timestamp (zero when the transport
+	// gives none).
+	Time time.Time
+}
+```
+
+CommandRequest is an NMT command a [Slave](#type-slave) received for itself, which it asks its [Authorizer](#type-authorizer) about. It is a description: changing it changes nothing the slave does.
+
+NMT module control (COB-ID 0) carries no sender: any node on the bus can send it, and nothing in a CommandRequest is authenticated.
 
 ### type GuardEvent
 
@@ -652,6 +696,18 @@ type Option func(*config)
 
 Option configures the services of this package. Each option names the services it applies to; the others ignore it.
 
+#### func WithAuthorizer
+
+```go
+func WithAuthorizer(a Authorizer) Option
+```
+
+WithAuthorizer makes a [Slave](#type-slave) ask a about every NMT command addressed to it (its node-ID or all nodes) before executing it: start, stop, enter pre-operational, reset node and reset communication. nil allows; an error refuses, and the slave discards the command: NMT has no response, so the master sees only that the state, reported by the heartbeat or node guarding, did not change. Commands for other nodes and malformed frames are not asked about (they are not executed).
+
+a is supplemental: it runs after the checks of CiA 301 (the frame, the addressed node-ID, an unconfigured node executing only resets) and can only refuse what they allow. It grants one command; the state a start grants lasts until the next command, local change or reset.
+
+a runs on a goroutine of its own while the slave's goroutine waits: meanwhile no other NMT command is executed (they wait in the subscription, in order). Its context ends at [Slave.Close](#func-slave-close); it has no deadline. A decision that allows after Close refuses ([canopen.ErrLateDecision](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrLateDecision)); one that panics or calls runtime.Goexit refuses ([canopen.ErrDecisionFailed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrDecisionFailed)) and the slave goes on. a may call [Slave.Close](#func-slave-close). Only a Slave uses this option: [NewHeartbeatProducer](#func-newheartbeatproducer), [NewHeartbeatConsumer](#func-newheartbeatconsumer) and [NewGuardResponder](#func-newguardresponder) fail with it, and [NewMaster](#func-newmaster) and [NewGuardMaster](#func-newguardmaster), which execute no command, ignore it.
+
 #### func WithBootUpHandler
 
 ```go
@@ -659,6 +715,14 @@ func WithBootUpHandler(h func()) Option
 ```
 
 WithBootUpHandler calls h just before a [Slave](#type-slave) sends its boot-up message (at Start and after every reset), on the goroutine that sends it: the moment the node stops being Initialising, for services that must not act on frames received earlier. It must not block. It may call [Slave.Close](#func-slave-close): the boot-up message is then not sent.
+
+#### func WithCommandHandler
+
+```go
+func WithCommandHandler(h func(CommandEvent)) Option
+```
+
+WithCommandHandler calls h with the decision about every NMT command addressed to a [Slave](#type-slave) (allowed or refused, with or without an Authorizer), on the slave's goroutine before the command is executed (h runs on a goroutine of its own while the slave waits, so it must return at once). Nothing is queued or dropped; a panic or runtime.Goexit in h is logged and changes nothing the slave does. Only a Slave uses it (see [WithAuthorizer](#func-withauthorizer)).
 
 #### func WithDictionary
 
@@ -866,7 +930,8 @@ Stats returns the counters.
 
 ```go
 type SlaveStats struct {
-	Commands uint64 `json:"commands"` // NMT commands executed
+	Commands uint64 `json:"commands"` // NMT commands addressed to the node (executed unless refused)
+	Refused  uint64 `json:"refused"`  // commands the Authorizer refused (WithAuthorizer)
 	Ignored  uint64 `json:"ignored"`  // commands for other nodes
 	Invalid  uint64 `json:"invalid"`  // malformed NMT frames
 	BootUps  uint64 `json:"bootUps"`  // boot-up messages sent

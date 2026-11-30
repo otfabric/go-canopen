@@ -54,6 +54,10 @@ type slaveConfig struct {
 	bitRate  func(selector uint8, b BitTiming) error
 	activate func(s Settings, delay time.Duration)
 	store    func(s Settings) error
+	// authorize and onDecision are WithAuthorizer and
+	// WithDecisionHandler.
+	authorize  Authorizer
+	onDecision func(Decision)
 	// fastscanAny makes the slave answer Fastscan whatever its node-ID,
 	// as Lely's does (tests of the master).
 	fastscanAny bool
@@ -143,7 +147,8 @@ type Slave struct {
 // node-ID node (1..127, or Unconfigured). The slave starts in the waiting
 // state. Options: [WithSlaveLogger], [WithStateHandler],
 // [WithNodeIDHandler], [WithResetHandler], [WithBitTimingHandler],
-// [WithActivateHandler], [WithStoreHandler].
+// [WithActivateHandler], [WithStoreHandler], [WithAuthorizer],
+// [WithDecisionHandler].
 func NewSlave(bus canopen.Bus, addr Address, node canopen.NodeID, opts ...SlaveOption) (*Slave, error) {
 	if !validNodeID(node) {
 		return nil, fmt.Errorf("lss: %w: %d", canopen.ErrInvalidNodeID, node)
@@ -533,12 +538,19 @@ func (s *Slave) configure(f *canbus.Frame, cs Command) (canbus.Frame, bool) {
 		}
 		node := canopen.NodeID(f.Data[1])
 		code, spec := CodeOK, uint8(0)
+		req := Request{Command: cs, NodeID: node}
+		var derr error
 		if !validNodeID(node) {
 			code = CodeOutOfRange
+		} else if derr = s.decide(&req); derr != nil {
+			code, spec = refusal(derr, CodeOutOfRange)
 		} else if h := s.cfg.nodeID; h != nil {
 			if err := s.callErr("node-ID handler", func() error { return h(node) }); err != nil {
 				code, spec = refusal(err, CodeOutOfRange)
 			}
+		}
+		if req.ID != 0 {
+			s.decided(req, derr, code, spec)
 		}
 		s.mu.Lock()
 		if code == CodeOK {
@@ -557,13 +569,20 @@ func (s *Slave) configure(f *canbus.Frame, cs Command) (canbus.Frame, bool) {
 		}
 		sel, idx := f.Data[1], BitTiming(f.Data[2])
 		code, spec := CodeOK, uint8(0)
+		req := Request{Command: cs, Selector: sel, BitTiming: idx}
+		var derr error
 		switch h := s.cfg.bitRate; {
 		case h == nil, sel == 0 && !idx.Valid():
 			code = CodeOutOfRange
 		default:
-			if err := s.callErr("bit timing handler", func() error { return h(sel, idx) }); err != nil {
+			if derr = s.decide(&req); derr != nil {
+				code, spec = refusal(derr, CodeOutOfRange)
+			} else if err := s.callErr("bit timing handler", func() error { return h(sel, idx) }); err != nil {
 				code, spec = refusal(err, CodeOutOfRange)
 			}
+		}
+		if req.ID != 0 {
+			s.decided(req, derr, code, spec)
 		}
 		s.mu.Lock()
 		if code == CodeOK {
@@ -580,16 +599,26 @@ func (s *Slave) configure(f *canbus.Frame, cs Command) (canbus.Frame, bool) {
 		}
 		delay := time.Duration(binary.LittleEndian.Uint16(f.Data[1:3])) * time.Millisecond
 		s.count(true)
-		if h := s.cfg.activate; h != nil {
+		req := Request{Command: cs, Delay: delay, Pending: pending}
+		derr := s.decide(&req)
+		s.decided(req, derr, 0, 0)
+		if h := s.cfg.activate; h != nil && derr == nil {
 			s.call("activate handler", func() { h(pending, delay) })
 		}
 		return canbus.Frame{}, false
 	case CmdStore:
 		code, spec := CodeOK, uint8(0)
+		req := Request{Command: cs, Pending: pending}
+		var derr error
 		if h := s.cfg.store; h == nil {
 			code = CodeOutOfRange
+		} else if derr = s.decide(&req); derr != nil {
+			code, spec = refusal(derr, CodeStoreFailed)
 		} else if err := s.callErr("store handler", func() error { return h(pending) }); err != nil {
 			code, spec = refusal(err, CodeStoreFailed)
+		}
+		if req.ID != 0 {
+			s.decided(req, derr, code, spec)
 		}
 		s.mu.Lock()
 		if code == CodeOK {

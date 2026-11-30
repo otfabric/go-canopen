@@ -3,7 +3,6 @@
 package pdo
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -54,11 +53,12 @@ type ErrorEvent struct {
 type Option func(*options)
 
 type options struct {
-	log     *slog.Logger
-	onError func(ErrorEvent)
-	onRx    func(data []byte)
-	fd, brs bool
-	clock   func() time.Time
+	log      *slog.Logger
+	onError  func(ErrorEvent)
+	onRx     func(data []byte)
+	fd, brs  bool
+	clock    func() time.Time
+	clockSet bool // WithClock: the application's clock, guarded
 }
 
 // WithLogger sets the logger (default: discard).
@@ -113,17 +113,20 @@ func WithFD(brs bool) Option {
 func WithClock(now func() time.Time) Option {
 	return func(o *options) {
 		if now != nil {
-			o.clock = now
+			o.clock, o.clockSet = now, true
 		}
 	}
 }
 
 func buildOptions(opts []Option) options {
-	o := options{log: slog.New(discard{}), clock: time.Now}
+	o := options{log: slog.New(slog.DiscardHandler), clock: time.Now}
 	for _, f := range opts {
 		f(&o)
 	}
 	o.log = callback.Logger(o.log)
+	if o.clockSet {
+		o.clock = guardClock(o.log, o.clock)
+	}
 	return o
 }
 
@@ -144,14 +147,6 @@ func (o *options) frame(c canopen.COBID, data []byte) (canbus.Frame, error) {
 	}
 	return newFrame(c, data)
 }
-
-// discard is a slog.Handler that drops everything.
-type discard struct{}
-
-func (discard) Enabled(context.Context, slog.Level) bool  { return false }
-func (discard) Handle(context.Context, slog.Record) error { return nil }
-func (d discard) WithAttrs([]slog.Attr) slog.Handler      { return d }
-func (d discard) WithGroup(string) slog.Handler           { return d }
 
 // newFrame returns a data frame for a COB-ID.
 func newFrame(c canopen.COBID, data []byte) (canbus.Frame, error) {

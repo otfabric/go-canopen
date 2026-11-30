@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -58,6 +59,9 @@ func NewHeartbeatProducer(bus canopen.Bus, node canopen.NodeID, state func() can
 		return nil, fmt.Errorf("nmt: heartbeat producer needs a state source")
 	}
 	p := &HeartbeatProducer{bus: bus, cfg: newConfig(opts), state: state, node: node, wake: make(chan struct{}, 1)}
+	if err := p.cfg.slaveOnly(); err != nil {
+		return nil, err
+	}
 	if d := p.cfg.dict; d != nil {
 		ms, err := d.GetUint(od.IndexProducerHeartbeat, 0)
 		if err != nil {
@@ -80,11 +84,11 @@ func (p *HeartbeatProducer) Start() error {
 	return p.lc.Start(func(context.Context) (func(context.Context), error) {
 		var unwatch func()
 		if d := p.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, data []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, data []byte) {
 				if v.Index == od.IndexProducerHeartbeat && v.SubIndex == 0 {
 					p.SetPeriod(millis(canopen.DecodeUint(data)))
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			if unwatch != nil {

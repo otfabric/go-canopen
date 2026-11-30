@@ -3,7 +3,6 @@
 package nmt
 
 import (
-	"io"
 	"log/slog"
 	"time"
 
@@ -34,6 +33,8 @@ type config struct {
 	onBootUp    func()
 	onHeartbeat func(HeartbeatEvent)
 	onGuard     func(GuardEvent)
+	authorize   Authorizer
+	onCommand   func(CommandEvent)
 	fd, brs     bool
 }
 
@@ -60,7 +61,7 @@ func newConfig(opts []Option) config {
 	return c
 }
 
-var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
+var discard = slog.New(slog.DiscardHandler)
 
 // stateOf calls a state source, which is the application's code: one
 // that does not return normally is logged and counts as Unknown.

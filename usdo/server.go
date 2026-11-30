@@ -56,12 +56,14 @@ const (
 )
 
 type session struct {
+	id       uint64 // the transfer's Request.ID
 	kind     int
 	index    uint16
 	sub      uint8
 	size     int
 	buf      []byte // download data, or upload data
 	seq      int    // segments accepted (download) or sent (upload)
+	dest     Address
 	deadline time.Time
 }
 
@@ -100,6 +102,26 @@ type Server struct {
 	// handle).
 	sessions map[sessKey]*session
 	now      func() time.Time
+	// cur is the transfer the message being handled belongs to (for the
+	// events of its aborts); only the service goroutine uses it.
+	cur transfer
+}
+
+// transfer identifies a transfer for its events.
+type transfer struct {
+	id    uint64
+	op    Operation
+	index uint16
+	sub   uint8
+}
+
+// of returns the transfer of a session.
+func (ss *session) of() transfer {
+	t := transfer{id: ss.id, op: OpDownload, index: ss.index, sub: ss.sub}
+	if ss.kind == kindUpload {
+		t.op = OpUpload
+	}
+	return t
 }
 
 // NewServer returns a USDO server for d. It does not receive until
@@ -181,7 +203,7 @@ func (s *Server) Close() error {
 // logged, and the read fails with [canopen.AbortGeneral].
 func (s *Server) dictRead(index uint16, sub uint8) (data []byte, err error) {
 	err = canopen.AbortGeneral
-	callback.Do(s.cfg.log, "dictionary hook", func() { data, err = s.d.Read(index, sub) })
+	callback.Access(s.cfg.log, s.d, index, sub, false, func() { data, err = s.d.Read(index, sub) })
 	return data, err
 }
 
@@ -189,7 +211,7 @@ func (s *Server) dictRead(index uint16, sub uint8) (data []byte, err error) {
 // hooks and the watchers.
 func (s *Server) dictWrite(index uint16, sub uint8, data []byte) (err error) {
 	err = canopen.AbortGeneral
-	callback.Do(s.cfg.log, "dictionary hook", func() { err = s.d.Write(index, sub, data) })
+	callback.Access(s.cfg.log, s.d, index, sub, true, func() { err = s.d.Write(index, sub, data) })
 	return err
 }
 
@@ -209,6 +231,10 @@ func (s *Server) Stats() ServerStats {
 type reply struct {
 	to canopen.NodeID
 	m  Message
+	// x and done: the transfer the reply belongs to, and whether it
+	// completes it (for the events).
+	x    transfer
+	done bool
 }
 
 func (s *Server) run(ctx context.Context, sub *canbus.Subscription) {
@@ -252,6 +278,7 @@ func (s *Server) expire(ctx context.Context) time.Time {
 	for k, ss := range s.sessions {
 		if !now.Before(ss.deadline) {
 			s.st.timeouts.Add(1)
+			s.cur = ss.of()
 			s.drop(k)
 			s.send(ctx, s.abort(k.client, k.id, ss.index, ss.sub, AbortTimeout))
 			continue
@@ -272,9 +299,19 @@ func (s *Server) send(ctx context.Context, r reply) {
 	}
 	sctx, cancel := sendCtx(ctx)
 	defer cancel()
-	if err := s.bus.Send(sctx, &f); err != nil {
+	err = s.bus.Send(sctx, &f)
+	if err != nil {
 		s.st.sendErrors.Add(1)
 		s.cfg.log.Debug("usdo server send", "error", err)
+	}
+	if s.cfg.events == nil {
+		return
+	}
+	switch {
+	case r.m.Cmd == CmdAbort:
+		s.emit(Event{Kind: EventAbortSent, ID: r.x.id, Op: r.x.op, Client: r.to, Session: r.m.Session, Index: r.m.Index, SubIndex: r.m.SubIndex, Code: r.m.Abort, Err: err})
+	case r.done:
+		s.emit(Event{Kind: EventCompleted, ID: r.x.id, Op: r.x.op, Client: r.to, Session: r.m.Session, Index: r.x.index, SubIndex: r.x.sub, Err: err})
 	}
 }
 
@@ -285,12 +322,61 @@ func (s *Server) addressed(a Address) bool {
 
 func (s *Server) abort(to canopen.NodeID, sid uint8, index uint16, sub uint8, code AbortCode) reply {
 	s.st.abortsSent.Add(1)
-	return reply{to, Message{Dest: Address(to), Cmd: CmdAbort, Session: sid, Index: index, SubIndex: sub, Abort: code}}
+	return reply{to: to, m: Message{Dest: Address(to), Cmd: CmdAbort, Session: sid, Index: index, SubIndex: sub, Abort: code}, x: s.cur}
+}
+
+// completes marks the reply of rs as the one that completes the current
+// transfer.
+func (s *Server) completes(rs []reply) []reply {
+	for i := range rs {
+		rs[i].x, rs[i].done = s.cur, true
+	}
+	return rs
+}
+
+// emit reports an event.
+func (s *Server) emit(ev Event) {
+	if h := s.cfg.events; h != nil {
+		callback.Do(s.cfg.log, "usdo event handler", func() { h(ev) })
+	}
+}
+
+// decide asks the Authorizer about a transfer after the server's checks
+// and returns the abort code of a refusal (0: allowed). It reports the
+// decision.
+func (s *Server) decide(k sessKey, dest Address, xfer TransferType, index uint16, sub uint8, data []byte) AbortCode {
+	a := s.cfg.authorize
+	if a == nil {
+		return 0
+	}
+	v, err := s.d.Variable(index, sub)
+	switch {
+	case err != nil:
+		return codeOf(err)
+	case s.cur.op == OpUpload && !v.Access.Readable():
+		return AbortWriteOnly
+	case s.cur.op == OpDownload:
+		if err := od.Validate(v, data); err != nil {
+			return codeOf(err)
+		}
+	default:
+		data = nil
+	}
+	req := Request{ID: s.cur.id, Op: s.cur.op, Transfer: xfer, Client: k.client, Session: k.id, Dest: dest, Index: index, SubIndex: sub, Data: data}
+	ctx, cancel := context.WithTimeout(s.lc.Context(), s.cfg.timeout)
+	defer cancel()
+	err = callback.Decide(ctx, s.cfg.log, "usdo authorizer", func(ctx context.Context) error { return a(ctx, req) })
+	var code AbortCode
+	if err != nil {
+		code = refusal(err)
+	}
+	s.emit(Event{Kind: EventDecided, ID: req.ID, Op: req.Op, Client: k.client, Session: k.id, Index: index, SubIndex: sub, Code: code, Err: err})
+	return code
 }
 
 func (s *Server) respond(to canopen.NodeID, m Message) []reply {
 	m.Dest = Address(to)
-	return []reply{{to, m}}
+	return []reply{{to: to, m: m}}
 }
 
 // drop ends a session.
@@ -338,6 +424,10 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 	}
 	s.st.requests.Add(1)
 	k := sessKey{client, m.Session}
+	s.cur = transfer{}
+	if ss := s.sessions[k]; ss != nil {
+		s.cur = ss.of()
+	}
 	if err != nil {
 		ss := s.sessions[k]
 		s.drop(k)
@@ -356,6 +446,10 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 			s.st.restarts.Add(1)
 			s.drop(k)
 		}
+		s.cur = transfer{id: transferIDs.Add(1), op: OpDownload, index: m.Index, sub: m.SubIndex}
+		if m.Cmd == CmdUpload {
+			s.cur.op = OpUpload
+		}
 		return s.initiate(k, m)
 	case CmdDownloadSegment, CmdBulkSegment, CmdDownloadLast, CmdBulkLast:
 		return s.segment(k, m)
@@ -365,6 +459,7 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 		if _, ok := s.sessions[k]; ok {
 			s.st.abortsReceived.Add(1)
 			s.drop(k)
+			s.emit(Event{Kind: EventAbortReceived, ID: s.cur.id, Op: s.cur.op, Client: client, Session: m.Session, Index: m.Index, SubIndex: m.SubIndex, Code: m.Abort})
 		}
 		return nil
 	default: // a response command sent to a server
@@ -379,6 +474,9 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 	obj := Message{Session: m.Session, Index: m.Index, SubIndex: m.SubIndex}
 	switch m.Cmd {
 	case CmdUpload:
+		if code := s.decide(k, m.Dest, TransferExpedited, m.Index, m.SubIndex, nil); code != 0 {
+			return refuse(code)
+		}
 		data, err := s.dictRead(m.Index, m.SubIndex)
 		if err != nil {
 			return refuse(codeOf(err))
@@ -388,7 +486,7 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 			obj.Cmd, obj.Data = CmdUploadExpedited, data
 			s.st.uploads.Add(1)
 			s.st.bytesUp.Add(uint64(len(data)))
-			return s.respond(k.client, obj)
+			return s.completes(s.respond(k.client, obj))
 		}
 		if len(s.sessions) >= s.cfg.sessions {
 			s.st.busy.Add(1)
@@ -398,11 +496,14 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 		if !ok {
 			return refuse(AbortOutOfMemory)
 		}
-		s.open(k, &session{kind: kindUpload, index: m.Index, sub: m.SubIndex, size: len(data), buf: data})
+		s.open(k, &session{id: s.cur.id, kind: kindUpload, index: m.Index, sub: m.SubIndex, size: len(data), buf: data})
 		obj.Cmd, obj.Size = CmdUploadInit, size
 		return s.respond(k.client, obj)
 	case CmdDownloadExpedited:
 		if code := s.checkDownload(k, m, len(m.Data)); code != 0 {
+			return refuse(code)
+		}
+		if code := s.decide(k, m.Dest, TransferExpedited, m.Index, m.SubIndex, m.Data); code != 0 {
 			return refuse(code)
 		}
 		if err := s.dictWrite(m.Index, m.SubIndex, m.Data); err != nil {
@@ -411,7 +512,7 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 		s.st.downloads.Add(1)
 		s.st.bytesDown.Add(uint64(len(m.Data)))
 		obj.Cmd = CmdDownloadExpeditedOK
-		return s.respond(k.client, obj)
+		return s.completes(s.respond(k.client, obj))
 	default: // segmented or bulk download
 	}
 	if s.cfg.maxSize > 0 && int64(m.Size) > int64(s.cfg.maxSize) {
@@ -428,7 +529,7 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 		s.st.busy.Add(1)
 		return refuse(AbortBusy)
 	}
-	ss := &session{kind: kindDownload, index: m.Index, sub: m.SubIndex, size: size, buf: make([]byte, 0, min(size, 1<<16))}
+	ss := &session{id: s.cur.id, kind: kindDownload, dest: m.Dest, index: m.Index, sub: m.SubIndex, size: size, buf: make([]byte, 0, min(size, 1<<16))}
 	obj.Cmd = CmdDownloadInitOK
 	if m.Cmd == CmdBulkInit {
 		ss.kind, obj.Cmd = kindBulk, CmdBulkInitOK
@@ -521,6 +622,13 @@ func (s *Server) segment(k sessKey, m Message) []reply {
 		return fail(AbortSize)
 	}
 	s.drop(k)
+	xfer := TransferSegmented
+	if bulk {
+		xfer = TransferBulk
+	}
+	if code := s.decide(k, ss.dest, xfer, ss.index, ss.sub, ss.buf); code != 0 {
+		return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, code)}
+	}
 	if err := s.dictWrite(ss.index, ss.sub, ss.buf); err != nil {
 		return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, codeOf(err))}
 	}
@@ -528,10 +636,10 @@ func (s *Server) segment(k sessKey, m Message) []reply {
 	s.st.bytesDown.Add(uint64(len(ss.buf)))
 	if bulk {
 		s.st.bulk.Add(1)
-		return s.respond(k.client, Message{Cmd: CmdBulkLastOK, Session: m.Session})
+		return s.completes(s.respond(k.client, Message{Cmd: CmdBulkLastOK, Session: m.Session}))
 	}
 	s.st.segmented.Add(1)
-	return s.respond(k.client, Message{Cmd: CmdDownloadLastOK, Session: m.Session})
+	return s.completes(s.respond(k.client, Message{Cmd: CmdDownloadLastOK, Session: m.Session}))
 }
 
 // counter returns the counter byte of segment n (1-based): n modulo 256.
@@ -566,6 +674,7 @@ func (s *Server) uploadSegment(k sessKey, m Message) []reply {
 		s.st.uploads.Add(1)
 		s.st.segmented.Add(1)
 		s.st.bytesUp.Add(u64(ss.size))
+		return s.completes(s.respond(k.client, out))
 	}
 	return s.respond(k.client, out)
 }

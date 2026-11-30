@@ -598,6 +598,8 @@ type RPDO struct {
 	// active length error code
 
 	// end of the synchronous window of the last SYNC; zero: none
+	// the writes of a received PDO
+	// their errors (under acc.mu)
 
 }
 ```
@@ -751,6 +753,8 @@ type TPDO struct {
 	// 254/255: a mapped object changed
 
 	// event timer deadline
+	// the reads of a transmission
+	// their errors (under acc.mu)
 
 }
 ```

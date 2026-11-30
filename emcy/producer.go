@@ -242,7 +242,7 @@ func (p *Producer) Start() error {
 	return p.lc.Start(func(context.Context) (func(context.Context), error) {
 		var unwatch func()
 		if d := p.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, data []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, data []byte) {
 				switch {
 				case v.Index == od.IndexCOBIDEmcy && v.SubIndex == 0:
 					if cob, ok := cobidOf(canopen.DecodeUint(data)); ok {
@@ -251,7 +251,7 @@ func (p *Producer) Start() error {
 				case v.Index == od.IndexInhibitEmcy && v.SubIndex == 0:
 					p.SetInhibit(inhibitDuration(canopen.DecodeUint(data)))
 				}
-			})
+			}))
 		}
 		p.mu.Lock()
 		p.started = true

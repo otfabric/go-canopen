@@ -69,6 +69,8 @@ type RPDO struct {
 	lenErr  uint16 // active length error code
 	pending []ErrorEvent
 	winEnd  time.Time // end of the synchronous window of the last SYNC; zero: none
+	acc     access    // the writes of a received PDO
+	errs    []error   // their errors (under acc.mu)
 
 	st struct {
 		received, applied, ignored, short, long, overwritten, writeErrors, timeouts, outsideWindow atomic.Uint64
@@ -158,19 +160,24 @@ func (r *RPDO) apply(m Mapping, data []byte) {
 	if err != nil {
 		return
 	}
-	for i, e := range m {
-		if e.IsDummy() {
-			continue
-		}
-		// The write runs the dictionary's write hooks and watchers,
-		// which are the application's code.
-		err := error(canopen.AbortGeneral)
-		callback.Do(r.log, "dictionary hook", func() { err = r.d.Write(e.Index, e.SubIndex, vals[i]) })
+	// The writes run the dictionary's write hooks and watchers, which
+	// are the application's code.
+	a := &r.acc
+	a.mu.Lock()
+	if cap(r.errs) < len(m) {
+		r.errs = make([]error, len(m))
+	}
+	errs := r.errs[:len(m)]
+	clear(errs)
+	a.log, a.d = r.log, r.d
+	a.run(m, vals, errs, false)
+	for i, err := range errs {
 		if err != nil {
 			r.st.writeErrors.Add(1)
-			r.log.Debug("write mapped object", "object", e, "err", err)
+			r.log.Debug("write mapped object", "object", m[i], "err", err)
 		}
 	}
+	a.mu.Unlock()
 	r.st.applied.Add(1)
 	if h := r.opt.onRx; h != nil {
 		callback.Do(r.log, "receive handler", func() { h(data) })

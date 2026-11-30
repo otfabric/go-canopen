@@ -51,6 +51,8 @@ Remote (routed, 81h..FEh) services: their layout (network-IDs) is not public; a 
 
 [Server](#type-server) and [Client](#type-client) follow the conventions of the other services: constructor with options ([WithLogger](#func-withlogger) ...), Start (subscribes before it returns), Close, Stats. A server runs one goroutine and any number of sessions (up to [WithMaxSessions](#func-withmaxsessions)); a client runs one dispatcher goroutine and transfers on the callers' goroutines.
 
+A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)); the client node-ID of a request is the one its CAN-ID claims.
+
 ## Constants
 
 ```go
@@ -271,6 +273,14 @@ func (a Address) String() string
 
 String formats the address.
 
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, req Request) error
+```
+
+An Authorizer decides a USDO transfer before the server accesses its dictionary: nil allows, an error refuses ([WithAuthorizer](#func-withauthorizer)).
+
 ### type CallOption
 
 ```go
@@ -466,6 +476,64 @@ func (c Command) String() string
 
 String names the command, e.g. "upload" or "remote upload".
 
+### type Event
+
+```go
+type Event struct {
+	Kind EventKind
+	// ID is the transfer's [Request.ID]; 0 for a message outside a
+	// transfer the server knows (a malformed message, an unknown session).
+	ID       uint64
+	Op       Operation
+	Client   canopen.NodeID // claimed
+	Session  uint8
+	Index    uint16
+	SubIndex uint8
+	Code     AbortCode
+	Err      error
+}
+```
+
+Event is a security-relevant fact of a [Server](#type-server) ([WithEvents](#func-withevents)).
+
+### type EventKind
+
+```go
+type EventKind uint8
+```
+
+EventKind is the kind of an [Event](#type-event).
+
+```go
+const (
+	// EventDecided: the Authorizer returned. Code is 0 when it allowed,
+	// else the abort code the server answers with; Err is what it
+	// returned. The answer is not sent yet.
+	EventDecided EventKind = iota + 1
+	// EventAbortSent: the server handed an abort to the bus (a refusal,
+	// a protocol error, a limit, a timeout); Err, when set, is the error
+	// of the bus, and the client got nothing.
+	EventAbortSent
+	// EventAbortReceived: the client aborted its transfer.
+	EventAbortReceived
+	// EventCompleted: the transfer ended successfully: for a download the
+	// dictionary write returned and the confirmation was handed to the
+	// bus (Err, when set, is the bus's error), for an upload the last
+	// data was handed to the bus.
+	EventCompleted
+)
+```
+
+Event kinds. Each names the stage it reports.
+
+#### func (EventKind) String
+
+```go
+func (k EventKind) String() string
+```
+
+String names the kind.
+
 ### type Message
 
 ```go
@@ -519,6 +587,31 @@ func (m Message) String() string
 
 String formats the message for logs.
 
+### type Operation
+
+```go
+type Operation uint8
+```
+
+Operation is what a USDO transfer does to the server's dictionary.
+
+```go
+const (
+	OpUpload   Operation = iota + 1 // the client reads a sub-object
+	OpDownload                      // the client writes a sub-object
+)
+```
+
+Operations.
+
+#### func (Operation) String
+
+```go
+func (o Operation) String() string
+```
+
+String names the operation.
+
 ### type Option
 
 ```go
@@ -527,6 +620,18 @@ type Option func(*config)
 
 Option configures a [Client](#type-client) or a [Server](#type-server). Each option names the side it applies to; the other ignores it.
 
+#### func WithAuthorizer
+
+```go
+func WithAuthorizer(a Authorizer) Option
+```
+
+WithAuthorizer makes a [Server](#type-server) ask a before every transfer accesses its dictionary: an upload before the read and its hooks; a download (expedited, segmented or bulk) once its data is complete and passed the server's checks (the object exists and is writable, type and size match, no parallel access), before the write, its hooks and watchers, and so before every effect the write has. nil allows; an error refuses, and the client receives an abort: the [AbortCode](#type-abortcode) in the error's chain, else the USDO code of a [canopen.AbortCode](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortCode) in it ([FromSDO](#func-fromsdo)), else AbortTransfer.
+
+a is supplemental: it runs after the checks CiA 1301 and the dictionary make and can only refuse what they allow. It grants one transfer.
+
+a runs on a goroutine of its own while the server's goroutine waits: meanwhile the server answers no client. Its context ends at the server's timeout ([WithTimeout](#func-withtimeout)) and at [Server.Close](#func-server-close). A decision that allows after that refuses (canopen.ErrLateDecision, answered with AbortTimeout); one that panics or calls runtime.Goexit refuses (canopen.ErrDecisionFailed, AbortUnknown) and the server goes on. Only a Server uses it: [NewClient](#func-newclient) fails with it.
+
 #### func WithBRS
 
 ```go
@@ -534,6 +639,14 @@ func WithBRS(on bool) Option
 ```
 
 WithBRS sends the frames with bit rate switching (both sides; default off, which every CAN FD network carries).
+
+#### func WithEvents
+
+```go
+func WithEvents(h func(Event)) Option
+```
+
+WithEvents makes a [Server](#type-server) report its \[Event]s to h, synchronously on the server's goroutine (h runs on a goroutine of its own while the server waits, so it must return at once). Nothing is queued or dropped. A panic or runtime.Goexit in h is logged and changes nothing the server does. Only a Server uses it: [NewClient](#func-newclient) fails with it.
 
 #### func WithGroups
 
@@ -599,6 +712,34 @@ func WithTimeout(d time.Duration) Option
 
 WithTimeout sets the response timeout of a [Client](#type-client) (the time it waits for each response, and the collection time of transfers to several servers) and the inactivity timeout after which a [Server](#type-server) aborts a transfer (both default 1 s).
 
+### type Request
+
+```go
+type Request struct {
+	// ID identifies the transfer: unique among the transfers of every
+	// server of the process, from 1. The [Event]s of the transfer carry
+	// it.
+	ID       uint64
+	Op       Operation
+	Transfer TransferType
+	Client   canopen.NodeID // claimed
+	Session  uint8
+	// Dest is the destination the request was sent to: the server's
+	// node-ID, broadcast or one of its groups.
+	Dest     Address
+	Index    uint16
+	SubIndex uint8
+	// Data is, for a download, the complete data to be written, after
+	// the server's checks passed; nil for an upload. It is borrowed:
+	// valid until the Authorizer returns, and not to be modified.
+	Data []byte
+}
+```
+
+Request is a USDO transfer a [Server](#type-server) asks its [Authorizer](#type-authorizer) about. It is a description: changing it changes nothing the server does.
+
+CAN carries no sender: Client is the node-ID in the CAN-ID the request arrived on (600h + client node-ID), which any node on the bus can send. It is claimed by the peer, and nothing in a Request is authenticated.
+
 ### type Result
 
 ```go
@@ -617,6 +758,9 @@ type Server struct {
 
 	// sessions are only used by the service goroutine (or a test calling
 	// handle).
+
+	// cur is the transfer the message being handled belongs to (for the
+	// events of its aborts); only the service goroutine uses it.
 
 }
 ```
@@ -715,3 +859,33 @@ type ServerStats struct {
 ```
 
 ServerStats counts what a [Server](#type-server) did.
+
+### type TransferType
+
+```go
+type TransferType uint8
+```
+
+TransferType is the transfer the client asked for.
+
+```go
+const (
+	// TransferExpedited is a download of up to [MaxExpedited] bytes in
+	// one message, or an upload (the client's request does not say which
+	// the server answers with: expedited up to MaxExpedited bytes, else
+	// segmented).
+	TransferExpedited TransferType = iota + 1
+	TransferSegmented              // a segmented download
+	TransferBulk                   // a bulk download
+)
+```
+
+Transfer types (CiA 1301).
+
+#### func (TransferType) String
+
+```go
+func (t TransferType) String() string
+```
+
+String names the transfer type.

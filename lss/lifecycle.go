@@ -3,7 +3,6 @@
 package lss
 
 import (
-	"io"
 	"log/slog"
 	"time"
 )
@@ -11,4 +10,4 @@ import (
 // sendTimeout bounds every frame a service sends on its own.
 const sendTimeout = time.Second
 
-var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
+var discard = slog.New(slog.DiscardHandler)

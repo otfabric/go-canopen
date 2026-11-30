@@ -27,7 +27,7 @@ type Stats struct {
 	Suppressed uint64 `json:"suppressed"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
-	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed)
+	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)
 	Heartbeat         nmt.HeartbeatProducerStats `json:"heartbeat"`
 	HeartbeatConsumer nmt.HeartbeatConsumerStats `json:"heartbeatConsumer"`
 	Guard             nmt.GuardStats             `json:"guard"`

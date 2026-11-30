@@ -133,6 +133,9 @@ func New(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Node, error) {
 		bus: bus, d: d, cfg: newConfig(opts),
 		lost: map[canopen.NodeID]bool{}, pdoErr: map[uint16]map[int]bool{},
 	}
+	if err := n.cfg.checkServerOptions(); err != nil {
+		return nil, err
+	}
 	if err := n.loadLSS(); err != nil {
 		return nil, err
 	}
@@ -191,7 +194,8 @@ func (n *Node) build(id canopen.NodeID) error {
 	if n.cfg.fd {
 		nopts = append(nopts, nmt.WithFD(n.cfg.brs))
 	}
-	n.slave, err = nmt.NewSlave(n.bus, id, append(nopts, nmt.WithStateHandler(n.onState), nmt.WithResetHandler(n.onReset), nmt.WithBootUpHandler(n.onBootUp))...)
+	slaveOpts := append(nopts, nmt.WithStateHandler(n.onState), nmt.WithResetHandler(n.onReset), nmt.WithBootUpHandler(n.onBootUp))
+	n.slave, err = nmt.NewSlave(n.bus, id, append(slaveOpts, n.nmtOptions()...)...)
 	if err != nil {
 		return err
 	}
@@ -250,6 +254,10 @@ func (n *Node) build(id canopen.NodeID) error {
 		sopts = append(sopts, syncobj.WithFD(n.cfg.brs))
 	}
 	if n.has(od.IndexCOBIDSync) {
+		// The node's SYNC handler runs on the consumer's goroutine: the
+		// PDOs' dictionary accesses it makes are guarded, and an RPDO
+		// received right after a SYNC finds the window of that SYNC.
+		callback.Library(n.onSync)
 		if n.syncC, err = syncobj.NewConsumer(n.bus, append(sopts, syncobj.WithHandler(n.onSync))...); err != nil {
 			return err
 		}

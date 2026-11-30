@@ -45,10 +45,11 @@ type ConsumerStats struct {
 // Consumer receives SYNC messages and reports them to a handler, with the
 // counter and the end of the synchronous window.
 type Consumer struct {
-	bus  canopen.Bus
-	cfg  config
-	lc   lifecycle.Service
-	wake chan struct{}
+	bus    canopen.Bus
+	cfg    config
+	lc     lifecycle.Service
+	wake   chan struct{}
+	inline bool
 
 	mu          sync.Mutex
 	cob         canopen.COBID
@@ -66,6 +67,9 @@ type Consumer struct {
 // [WithOverflow], [WithFD].
 func NewConsumer(bus canopen.Bus, opts ...Option) (*Consumer, error) {
 	c := &Consumer{bus: bus, cfg: newConfig(opts), wake: make(chan struct{}, 1)}
+	// A handler of the library's own (callback.Library) runs on the
+	// consumer's goroutine.
+	c.inline = c.cfg.handler != nil && callback.IsLibrary(c.cfg.handler)
 	c.cob = c.cfg.cob
 	if d := c.cfg.dict; d != nil {
 		cob, err := d.GetUint(od.IndexCOBIDSync, 0)
@@ -120,7 +124,7 @@ func (c *Consumer) Start() error {
 		}
 		var unwatch func()
 		if d := c.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, data []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, data []byte) {
 				x := canopen.DecodeUint(data)
 				c.mu.Lock()
 				switch {
@@ -143,7 +147,7 @@ func (c *Consumer) Start() error {
 				case c.wake <- struct{}{}:
 				default:
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			if unwatch != nil {
@@ -178,7 +182,9 @@ func (c *Consumer) run(ctx context.Context, sub *canbus.Subscription, cob canope
 			sub, cob = nsub, ncob
 		case f := <-sub.Frames():
 			if e, ok := c.receive(&f, cob); ok {
-				if h := c.cfg.handler; h != nil {
+				if h := c.cfg.handler; h != nil && c.inline {
+					h(e)
+				} else if h != nil {
 					callback.Do(c.cfg.log, "sync handler", func() { h(e) })
 				}
 			}

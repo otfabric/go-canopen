@@ -918,13 +918,24 @@ func TestManagerFailures(t *testing.T) {
 	}
 	// Busy while a process runs.
 	assign(t, d, 9, master.NewAssignment(master.AssignSlave|master.AssignBoot, 0, 0))
+	sub, err := buses[2].Subscribe() // a port does not receive its own frames
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Close() }()
 	done := make(chan error, 1)
 	go func() { done <- r.m.BootSlave(ctx, 9) }()
-	nettest.Eventually(t, time.Second, "booting", func() bool {
-		_, finished := r.m.SlaveStatus(9)
-		return !finished
-	})
-	time.Sleep(10 * time.Millisecond)
+	// The process runs once its first request to node 9 is on the bus
+	// (SlaveStatus reports not done before the first process too).
+	for {
+		f, err := sub.Receive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.ID == 0x609 {
+			break
+		}
+	}
 	if err := r.m.BootSlave(ctx, 9); !errors.Is(err, canopen.ErrBusy) {
 		t.Fatalf("busy: %v", err)
 	}
