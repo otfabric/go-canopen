@@ -141,10 +141,17 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   whose sum would overflow keeps its plain value.
 - **Fastscan silence is "no".** A query unanswered within its window
   counts as no match, so an answer later than the window can hide a
-  device. Where silence contradicts an earlier answer (a selection or a
+  device. Where silence contradicts an earlier answer in a listing (a
   listed prefix), the step is repeated with the window doubled, up to
-  8 times `WithFastscanTimeout`; a device that is slow on every answer
-  needs a longer `WithFastscanTimeout`.
+  8 times `WithFastscanTimeout`. A restarted `FastscanSelect` listens
+  twice the longest time an answer took (its first query, which every
+  candidate answers, waits up to 8 windows), from 1 to 8 times
+  `WithFastscanTimeout`: a restart after lost frames, with answers in
+  time, keeps the configured window. The first attempt
+  listens the configured window (its first query re-sent
+  `WithFastscanRetries` times), so a device that answers later than
+  those windows together is not found: a device that is slow on every
+  answer needs a longer `WithFastscanTimeout`.
 
 - **Segmented SDO cannot detect corruption.** CiA 301 relies on the CAN
   CRC; a corrupted segment is stored as received. Block transfers with

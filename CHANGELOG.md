@@ -7,7 +7,9 @@ Release notes with details are in [RELEASE.md](RELEASE.md).
 `node` and `sdo` server: an SDO request received after an NMT stop
 command is no longer answered; the server disables itself at the
 command, in frame order (`sdo.WithResetFence`), instead of at the state
-change that follows it.
+change that follows it. `lss`: a restarted `FastscanSelect` listens twice
+the longest answer time instead of widening its window by the number of
+restarts, so restarts after lost frames cost no longer windows.
 
 ## v0.7.1 (2026-11-30)
 

@@ -524,7 +524,7 @@ Each bit costs two queries, each at least one listening window, so a device cost
 func (m *Master) FastscanSelect(ctx context.Context, o FastscanOptions) (a Address, ok bool, err error)
 ```
 
-FastscanSelect identifies one unconfigured slave (the lowest address, unless frames are lost) with Fastscan and leaves it in the configuration state, as CANopenNode's CO\_LSSmaster\_IdentifyFastscan and python canopen's fast\_scan do. ok is false when no unconfigured slave answers. When frames are lost the identification restarts (up to Retries+3 times) and finally fails with ErrFastscan.
+FastscanSelect identifies one unconfigured slave (the lowest address, unless frames are lost) with Fastscan and leaves it in the configuration state, as CANopenNode's CO\_LSSmaster\_IdentifyFastscan and python canopen's fast\_scan do. ok is false when no unconfigured slave answers. When frames are lost the identification restarts (up to Retries+3 times) and finally fails with ErrFastscan. A restart cannot tell a lost answer from a late one, the answers' times can: the restarted identification listens twice the longest time an answer took (its first query, which every candidate answers, waits up to 8 windows), at least the configured window and at most 8 times it.
 
 #### func (Master) Identify
 
@@ -652,7 +652,7 @@ WithFastscanRetries sets the default number of times an unanswered, idempotent F
 func WithFastscanTimeout(d time.Duration) MasterOption
 ```
 
-WithFastscanTimeout sets the default listening window of a Fastscan query and of the inquiries that check a selection (default DefaultFastscanTimeout). Silence is the "no" answer of Fastscan, so every query costs this window when no slave matches; it must exceed the slaves' response time (two frame times plus processing). A step whose silence contradicts an earlier answer is repeated with the window doubled, up to 8 times this value.
+WithFastscanTimeout sets the default listening window of a Fastscan query and of the inquiries that check a selection (default DefaultFastscanTimeout). Silence is the "no" answer of Fastscan, so every query costs this window when no slave matches; it must exceed the slaves' response time (two frame times plus processing). A step whose silence contradicts an earlier answer is repeated with the window doubled, up to 8 times this value. A restarted [Master.FastscanSelect](#func-master-fastscanselect) listens twice the longest time an answer took, from this value up to 8 times it.
 
 #### func WithInhibit
 

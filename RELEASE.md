@@ -26,6 +26,21 @@ that version as the release notes. Add the section, headed exactly
   refuses enables the server again (a request received while the
   decision was pending is not answered), as a refused reset renews it.
 
+### Changed
+
+- `lss`: a restarted `FastscanSelect` (and so `AssignAll`) no longer
+  widens its listening window for the whole attempt by the number of
+  restarts (2, 4, then 8 times `WithFastscanTimeout`). It listens twice
+  the longest time an answer took so far (its first query, which every
+  candidate answers, waits up to 8 windows), from 1 to 8 times the
+  configured window. A restart after lost frames, with answers in time,
+  keeps the configured window: the lss chaos test `TestMonkeyAssignAll`
+  (8% loss) takes 3.4 s per seed instead of 8.4 s, with the same
+  restarts and no failure over 100 seeds. A device that answers after
+  the window (up to twice it, 10 ms window) is still found, after one
+  restart instead of two or three. Listings (`Fastscan`) keep widening
+  the step whose silence contradicts an earlier answer.
+
 ### Documentation
 
 - LIMITATIONS.md: a repeated upload response held back by the link can

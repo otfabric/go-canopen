@@ -106,7 +106,9 @@ func WithInhibit(d time.Duration) MasterOption {
 // every query costs this window when no slave matches; it must exceed
 // the slaves' response time (two frame times plus processing). A step
 // whose silence contradicts an earlier answer is repeated with the
-// window doubled, up to 8 times this value.
+// window doubled, up to 8 times this value. A restarted
+// [Master.FastscanSelect] listens twice the longest time an answer took,
+// from this value up to 8 times it.
 func WithFastscanTimeout(d time.Duration) MasterOption {
 	return func(c *masterConfig) {
 		if d > 0 {
@@ -370,18 +372,25 @@ func (s *session) drain() {
 // settle 0 returns at the first match, settle >= window collects until the
 // window ends. Frames that do not match are counted as unexpected.
 func (s *session) listen(window time.Duration, want Command, settle time.Duration) ([]canbus.Frame, error) {
+	got, _, err := s.listenAt(window, want, settle)
+	return got, err
+}
+
+// listenAt is listen that also returns when the first match came.
+func (s *session) listenAt(window time.Duration, want Command, settle time.Duration) ([]canbus.Frame, time.Time, error) {
 	end := time.Now().Add(window)
 	t := time.NewTimer(window)
 	defer t.Stop()
 	var out []canbus.Frame
+	var first time.Time
 	for {
 		select {
 		case <-s.ctx.Done():
-			return out, s.ctx.Err()
+			return out, first, s.ctx.Err()
 		case <-s.sub.Done():
-			return out, canopen.ErrClosed
+			return out, first, canopen.ErrClosed
 		case <-t.C:
-			return out, nil
+			return out, first, nil
 		case f := <-s.sub.Frames():
 			if !matchResponse(&f, want) {
 				s.m.count(func(st *MasterStats) { st.Unexpected++ })
@@ -392,10 +401,11 @@ func (s *session) listen(window time.Duration, want Command, settle time.Duratio
 			if len(out) > 1 {
 				continue
 			}
+			first = time.Now()
 			if settle <= 0 {
-				return out, nil
+				return out, first, nil
 			}
-			if until := time.Now().Add(settle); until.Before(end) {
+			if until := first.Add(settle); until.Before(end) {
 				t.Reset(time.Until(until)) // Go 1.23 timers: no stale expiry after Reset
 			}
 		}

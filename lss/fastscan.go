@@ -34,6 +34,7 @@ type fastscan struct {
 	s       *session
 	window  time.Duration
 	base    time.Duration // window before any restart widened it
+	slowest time.Duration // longest time an acknowledgement took (timedQuery)
 	retries int
 	known   map[Part]uint32
 }
@@ -61,13 +62,14 @@ func (fs *fastscan) restart() {
 	fs.s.m.count(func(st *MasterStats) { st.Restarts++ })
 }
 
-// widened sets the listening window for the n-th repetition of a step:
-// the configured window doubled n times, up to maxWiden times. A step is
-// repeated when silence contradicts an earlier answer: the answer
-// usually came after its window (a busy slave or a loaded host) and the
-// same window would miss it again. Callers return to widened(0) once
-// the step is done, so later silences, the normal "no" of Fastscan, cost
-// the configured window.
+// widened sets the listening window for the n-th repetition of a step
+// of a listing ([Master.Fastscan]): the configured window doubled n
+// times, up to maxWiden times. A step is repeated when silence
+// contradicts an earlier answer: the answer was lost, or came after its
+// window (a busy slave or a loaded host) and the same window would miss
+// it again. Callers return to widened(0) once the step is done, so later
+// silences, the normal "no" of Fastscan, cost the configured window. A
+// restarted selection sets its window by measuring instead (remeasure).
 func (fs *fastscan) widened(n int) {
 	fs.window = min(fs.base<<min(n, 3), maxWiden*fs.base)
 }
@@ -79,21 +81,32 @@ func (fs *fastscan) widened(n int) {
 // they do not leak into the next query; stragglers are discarded before
 // the next query. An unanswered query is sent again retries times.
 func (fs *fastscan) query(id uint32, bitCheck uint8, sub, next Part, retries int) (bool, error) {
+	ok, _, err := fs.timedQuery(id, bitCheck, sub, next, retries, fs.window, fs.window/4)
+	return ok, err
+}
+
+// timedQuery is query with its own listening window and settle time; it
+// also returns how long the first acknowledgement of the answered request
+// took.
+func (fs *fastscan) timedQuery(id uint32, bitCheck uint8, sub, next Part, retries int, window, settle time.Duration) (bool, time.Duration, error) {
 	for attempt := 0; ; attempt++ {
 		fs.s.drain()
 		fs.s.m.count(func(st *MasterStats) { st.Queries++ })
 		if err := fs.s.send(fastscanFrame(id, bitCheck, sub, next)); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		got, err := fs.s.listen(fs.window, CmdIdentifySlave, fs.window/4)
+		sent := time.Now()
+		got, first, err := fs.s.listenAt(window, CmdIdentifySlave, settle)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if len(got) > 0 {
-			return true, nil
+			took := first.Sub(sent)
+			fs.slowest = max(fs.slowest, took)
+			return true, took, nil
 		}
 		if attempt >= retries {
-			return false, nil
+			return false, 0, nil
 		}
 		fs.s.m.count(func(st *MasterStats) { st.Retries++ })
 	}
@@ -103,6 +116,27 @@ func (fs *fastscan) query(id uint32, bitCheck uint8, sub, next Part, retries int
 // whether any unconfigured slave answered.
 func (fs *fastscan) reset() (bool, error) {
 	return fs.query(0, fastscanConfirm, PartVendor, PartVendor, fs.retries)
+}
+
+// remeasure is the reset of a restarted identification, which sets the
+// listening window of that attempt. A restart follows silence where a
+// slave should have answered: an answer lost, or one that came after the
+// window, which silence cannot tell apart. The answers tell: the window
+// is twice the longest time an acknowledgement took so far, at least the
+// configured window and at most maxWiden times it. Every candidate
+// answers the reset, so it measures too: it listens up to maxWiden
+// windows (settling a quarter of the configured one). A link that loses
+// frames but answers in time keeps the configured window; a slave (or a
+// loaded host) whose answers come late, or close to the end of the
+// window, gets a window that fits them.
+func (fs *fastscan) remeasure() (bool, error) {
+	limit := maxWiden * fs.base
+	ok, _, err := fs.timedQuery(0, fastscanConfirm, PartVendor, PartVendor, fs.retries, limit, fs.base/4)
+	if err != nil || !ok {
+		return false, err
+	}
+	fs.window = min(max(fs.base, 2*fs.slowest), limit)
+	return true, nil
 }
 
 // verify checks a whole part and moves the matching slaves to the next
@@ -336,7 +370,11 @@ func tooMany() error {
 // CO_LSSmaster_IdentifyFastscan and python canopen's fast_scan do. ok is
 // false when no unconfigured slave answers. When frames are lost the
 // identification restarts (up to Retries+3 times) and finally fails with
-// ErrFastscan.
+// ErrFastscan. A restart cannot tell a lost answer from a late one, the
+// answers' times can: the restarted identification listens twice the
+// longest time an answer took (its first query, which every candidate
+// answers, waits up to 8 windows), at least the configured window and at
+// most 8 times it.
 func (m *Master) FastscanSelect(ctx context.Context, o FastscanOptions) (a Address, ok bool, err error) {
 	s, err := m.begin(ctx)
 	if err != nil {
@@ -350,11 +388,12 @@ func (fs *fastscan) selectOne() (Address, bool, error) {
 	attempts := fs.retries + fs.s.m.cfg.fsAttempts
 	defer fs.widened(0)
 	for attempt := range attempts {
+		reset := fs.reset
 		if attempt > 0 {
 			fs.restart()
+			reset = fs.remeasure
 		}
-		fs.widened(attempt)
-		ok, err := fs.reset()
+		ok, err := reset()
 		if err != nil || !ok {
 			return Address{}, false, err
 		}
