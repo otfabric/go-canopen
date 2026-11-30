@@ -99,8 +99,9 @@ func TestTransitionHandlerBeforeState(t *testing.T) {
 }
 
 // TestTransitionsSerialised: a state change by another goroutine waits
-// until the running transition took its state; the transitions and the
-// state handler calls come in that order and the last state holds.
+// until the running transition took its state; the transition handler
+// calls come in that order, each state handler call follows its
+// transition, and the last state holds.
 func TestTransitionsSerialised(t *testing.T) {
 	g := newGate(canopen.StateOperational)
 	ev := newEvents[StateChange]()
@@ -129,10 +130,17 @@ func TestTransitionsSerialised(t *testing.T) {
 	if len(got) != len(want) || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("transitions %v, want %v", got, want)
 	}
-	first := ev.wait(t, time.Second, func(StateChange) bool { return true })
-	second := ev.wait(t, time.Second, func(StateChange) bool { return true })
-	if first.To != canopen.StateOperational || second.From != canopen.StateOperational || second.To != canopen.StateStopped {
-		t.Fatalf("state handler %+v then %+v", first, second)
+	// The state handlers run once each transition took its state, on the
+	// goroutine that made it (the slave's, the SetState caller's): they
+	// may run concurrently and in either order (WithStateHandler).
+	seen := map[[2]canopen.NMTState]bool{}
+	for range 2 {
+		sc := ev.wait(t, time.Second, func(StateChange) bool { return true })
+		seen[[2]canopen.NMTState{sc.From, sc.To}] = true
+	}
+	if !seen[[2]canopen.NMTState{canopen.StatePreOperational, canopen.StateOperational}] ||
+		!seen[[2]canopen.NMTState{canopen.StateOperational, canopen.StateStopped}] {
+		t.Fatalf("state handler calls %v", seen)
 	}
 	if s.State() != canopen.StateStopped {
 		t.Fatalf("state %v", s.State())
