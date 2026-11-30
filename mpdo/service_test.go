@@ -97,6 +97,8 @@ func TestDAM(t *testing.T) {
 	if getU(dc, idxU32, 0) != 0 {
 		t.Error("node 7 written")
 	}
+	// The receive handler is called after the write.
+	eventually(t, "receive event", func() bool { return len(rb.events()) >= 1 })
 	ev := rb.events()
 	if len(ev) != 1 || ev[0].PDO != 1 || ev[0].Index != idxU32 || !ev[0].Message.DAM || ev[0].Message.Node != 6 || len(ev[0].Data) != 4 {
 		t.Errorf("events %+v", ev)
@@ -118,6 +120,7 @@ func TestDAM(t *testing.T) {
 	if st := p.Stats(); st.Sent != 3 || st.SendErrors != 0 {
 		t.Errorf("producer %+v", st)
 	}
+	eventually(t, "node 6 applied 3", func() bool { return cb.Stats().Applied == 3 })
 	if st := cb.Stats(); st.Received != 3 || st.Applied != 3 {
 		t.Errorf("consumer %+v", st)
 	}
