@@ -149,7 +149,9 @@ report errors instead of panicking. Resource bounds:
   panics or calls `runtime.Goexit`, and logged with its stack; the
   service goes on (OBSERVABILITY.md, LIMITATIONS.md). Since v0.7.0 it
   runs on a goroutine of its own while the service waits, so that a
-  `runtime.Goexit` ends that goroutine and not the service's.
+  `runtime.Goexit` ends that goroutine and not the service's (a
+  dictionary access that runs no hook or watcher of the application
+  stays on the service's goroutine; LIMITATIONS.md).
 - A closed service, node or master sends nothing: operations fail with
   `ErrClosed` (LIMITATIONS.md lists the single frames an application
   call may still complete).

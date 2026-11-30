@@ -132,7 +132,13 @@ Every long-running service follows one pattern:
   the callback still does not wait for itself. When the callback panics
   or calls `runtime.Goexit` it is stopped there and logged with its
   stack, with none of the service's state locks held, and the service
-  goes on. A decision (`callback.Decide`) that does so refuses
+  goes on. A dictionary access that runs no hook or watcher of the
+  application stays on the service's goroutine: package `od` answers,
+  through `internal/odcode`, whether an access does, counting as the
+  library's own the hooks and watchers marked with `callback.Library`
+  (the PDO, heartbeat, SYNC, TIME and EMCY services' watchers, and a
+  node's SYNC handler). A decision (`callback.Decide`) that panics or
+  calls `runtime.Goexit` refuses
   (`ErrDecisionFailed`), and so does one that allows after its context
   ended (`ErrLateDecision`).
 - The services with one goroutine share their Start/Close state

@@ -203,7 +203,7 @@ func (s *Server) Close() error {
 // logged, and the read fails with [canopen.AbortGeneral].
 func (s *Server) dictRead(index uint16, sub uint8) (data []byte, err error) {
 	err = canopen.AbortGeneral
-	callback.Do(s.cfg.log, "dictionary hook", func() { data, err = s.d.Read(index, sub) })
+	callback.Access(s.cfg.log, s.d, index, sub, false, func() { data, err = s.d.Read(index, sub) })
 	return data, err
 }
 
@@ -211,7 +211,7 @@ func (s *Server) dictRead(index uint16, sub uint8) (data []byte, err error) {
 // hooks and the watchers.
 func (s *Server) dictWrite(index uint16, sub uint8, data []byte) (err error) {
 	err = canopen.AbortGeneral
-	callback.Do(s.cfg.log, "dictionary hook", func() { err = s.d.Write(index, sub, data) })
+	callback.Access(s.cfg.log, s.d, index, sub, true, func() { err = s.d.Write(index, sub, data) })
 	return err
 }
 

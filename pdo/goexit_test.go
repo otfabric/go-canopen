@@ -107,13 +107,13 @@ func TestClockGuarded(t *testing.T) {
 }
 
 // The budgets of the unset hot path: an RPDO's writes and a TPDO's reads
-// with no hook, no watcher and no handler. v0.6.4 measured 9 and 4
-// allocations; the one more of each is the goroutine the dictionary
-// access of a PDO runs on (one per PDO, not per mapped object), so that a
-// hook that calls runtime.Goexit does not end the PDO's goroutine.
+// with no hook, no watcher and no handler of the application (the PDOs'
+// own watchers are the library's). The access then runs on the PDO's
+// goroutine, without the goroutine an access that runs the application's
+// code gets: as many allocations as v0.6.4 (9 and 4).
 const (
-	allocsApply = 10
-	allocsRead  = 5
+	allocsApply = 9
+	allocsRead  = 4
 )
 
 func TestUnsetPathAllocations(t *testing.T) {
@@ -125,10 +125,13 @@ func TestUnsetPathAllocations(t *testing.T) {
 	rp := newRPDO(t, a, d, 1)
 	tp := newTPDO(t, a, d, 1)
 	data := []byte{1, 2, 0}
-	if n := testing.AllocsPerRun(200, func() { rp.apply(m, data) }); n > allocsApply {
-		t.Errorf("RPDO apply: %.0f allocations, budget %d", n, allocsApply)
+	apply := testing.AllocsPerRun(200, func() { rp.apply(m, data) })
+	read := testing.AllocsPerRun(200, func() { _, _ = tp.read(m) })
+	t.Logf("allocations: RPDO apply %.0f, TPDO read %.0f", apply, read)
+	if apply > allocsApply {
+		t.Errorf("RPDO apply: %.0f allocations, budget %d", apply, allocsApply)
 	}
-	if n := testing.AllocsPerRun(200, func() { _, _ = tp.read(m) }); n > allocsRead {
-		t.Errorf("TPDO read: %.0f allocations, budget %d", n, allocsRead)
+	if read > allocsRead {
+		t.Errorf("TPDO read: %.0f allocations, budget %d", read, allocsRead)
 	}
 }

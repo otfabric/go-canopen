@@ -228,13 +228,13 @@ func (p *Producer) Start() error {
 	return p.lc.Start(func(context.Context) (func(context.Context), error) {
 		var unwatch func()
 		if d := p.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, data []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, data []byte) {
 				if v.Index == od.IndexCOBIDTime && v.SubIndex == 0 {
 					p.mu.Lock()
 					p.cob = cobID(canopen.DecodeUint(data))
 					p.mu.Unlock()
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			if unwatch != nil {
@@ -357,7 +357,7 @@ func (c *Consumer) Start() error {
 		}
 		var unwatch func()
 		if d := c.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, data []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, data []byte) {
 				if v.Index != od.IndexCOBIDTime || v.SubIndex != 0 {
 					return
 				}
@@ -368,7 +368,7 @@ func (c *Consumer) Start() error {
 				case c.wake <- struct{}{}:
 				default:
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			if unwatch != nil {

@@ -254,6 +254,10 @@ func (n *Node) build(id canopen.NodeID) error {
 		sopts = append(sopts, syncobj.WithFD(n.cfg.brs))
 	}
 	if n.has(od.IndexCOBIDSync) {
+		// The node's SYNC handler runs on the consumer's goroutine: the
+		// PDOs' dictionary accesses it makes are guarded, and an RPDO
+		// received right after a SYNC finds the window of that SYNC.
+		callback.Library(n.onSync)
 		if n.syncC, err = syncobj.NewConsumer(n.bus, append(sopts, syncobj.WithHandler(n.onSync))...); err != nil {
 			return err
 		}

@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/mpdo"
 	"github.com/otfabric/go-canopen/od"
 	"github.com/otfabric/go-canopen/pdo"
@@ -46,7 +47,7 @@ func (n *Node) installMPDO() error {
 			return err
 		}
 	}
-	n.unhook = append(n.unhook, n.d.Watch(n.mp.watch))
+	n.unhook = append(n.unhook, n.d.Watch(callback.Lib(n.mp.watch)))
 	return nil
 }
 

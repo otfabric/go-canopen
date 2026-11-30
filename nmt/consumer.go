@@ -323,11 +323,11 @@ func (c *HeartbeatConsumer) Start() error {
 		}
 		var unwatch func()
 		if d := c.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, _ []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, _ []byte) {
 				if v.Index == od.IndexConsumerHeartbeat {
 					c.loadDict()
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			defer func() { _ = sub.Close() }()

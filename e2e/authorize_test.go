@@ -60,6 +60,8 @@ func runAuthorization(t *testing.T, open opener) {
 		t.Fatalf("upload after the refusal: % X, %v", v, err)
 	}
 	must(t, c.Download(ctx, nettest.IdxOut32, 0, u32(7)))
+	// The completed event follows the confirmation of the download.
+	nettest.Eventually(t, 5*time.Second, "the completed download event", func() bool { return completedSDO.Load() >= 1 })
 	if refusedSDO.Load() != 1 || completedSDO.Load() != 1 {
 		t.Fatalf("SDO events: %d refused, %d completed downloads", refusedSDO.Load(), completedSDO.Load())
 	}

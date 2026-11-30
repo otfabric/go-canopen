@@ -246,11 +246,23 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   watchers, decisions) runs on a goroutine of its own while the service
   waits, so that one calling `runtime.Goexit` does not end the service:
   each such call costs a goroutine hand-off (microseconds, scheduler
-  dependent). A PDO makes one per received or transmitted PDO for all
-  its mapped objects (one allocation more than v0.6.4, pinned by
-  `pdo.TestUnsetPathAllocations`); an SDO transfer one per dictionary
-  access, at fewer allocations than v0.6.4
-  (`sdo.TestUnsetPathAllocations`).
+  dependent; an expedited SDO round trip on the virtual bus takes about
+  twice as long with a hook on the object as without). A PDO makes one
+  per received or transmitted PDO for all its mapped objects, an SDO,
+  USDO or MPDO server one per dictionary access, each only when the
+  access runs a hook or watcher of the application: the library's own
+  watchers (those of the PDOs, heartbeat, SYNC, TIME and EMCY services)
+  do not count, and an access without one runs on the service's
+  goroutine as in v0.6.4 (`sdo` and `pdo` `TestUnsetPathAllocations`).
+  Whether an access runs the application's code is decided from the
+  hooks and watchers registered when it starts: a hook or watcher
+  registered while the access is in progress may run on the service's
+  goroutine for that access (a panic is still stopped and logged; a
+  `runtime.Goexit` would end the service). A node passes a received
+  SYNC to its PDOs on the SYNC consumer's goroutine, without a hand-off
+  (the PDOs' dictionary accesses are guarded where they are made), so
+  that the synchronous window of the SYNC is in force when the next
+  RPDO is received.
 
 ## Decision points
 

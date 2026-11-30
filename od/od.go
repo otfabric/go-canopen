@@ -26,6 +26,8 @@ import (
 	"sync"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/odcode"
 )
 
 // ObjectType is the object code of an object (CiA 301 table 42).
@@ -223,7 +225,40 @@ type Dictionary struct {
 	reads    map[hookKey][]hook[ReadHook]
 	writes   map[hookKey][]hook[WriteHook]
 	watchers map[int]Watcher
+	appW     int
 	nextW    int
+}
+
+func init() {
+	odcode.Set(func(d any, index uint16, sub uint8, write bool) bool {
+		x, ok := d.(*Dictionary)
+		return !ok || x.runsApp(index, sub, write)
+	})
+}
+
+// runsApp reports whether a remote access of the sub-object (a write
+// when write is set) calls the application's code: a hook, or for a
+// write a watcher, that callback.Library did not mark when it was
+// registered (appW counts those watchers).
+func (d *Dictionary) runsApp(index uint16, sub uint8, write bool) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if write {
+		return d.appW > 0 || appHook(d.writes, index, sub)
+	}
+	return appHook(d.reads, index, sub)
+}
+
+// appHook reports whether a hook of the sub-object is the application's.
+func appHook[H any](m map[hookKey][]hook[H], index uint16, sub uint8) bool {
+	for _, k := range [2]hookKey{{index, int(sub)}, {index, -1}} {
+		for _, x := range m[k] {
+			if !x.lib {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // New returns an empty dictionary for a node; node-ID-relative defaults
@@ -673,7 +708,7 @@ func (d *Dictionary) OnRead(index uint16, sub int, h ReadHook) (remove func()) {
 	k := hookKey{index, sub}
 	id := d.nextW
 	d.nextW++
-	d.reads[k] = append(d.reads[k], hook[ReadHook]{id, h})
+	d.reads[k] = append(d.reads[k], hook[ReadHook]{id, h, callback.IsLibrary(h)})
 	return func() { d.mu.Lock(); removeHook(d.reads, k, id); d.mu.Unlock() }
 }
 
@@ -686,7 +721,7 @@ func (d *Dictionary) OnWrite(index uint16, sub int, h WriteHook) (remove func())
 	k := hookKey{index, sub}
 	id := d.nextW
 	d.nextW++
-	d.writes[k] = append(d.writes[k], hook[WriteHook]{id, h})
+	d.writes[k] = append(d.writes[k], hook[WriteHook]{id, h, callback.IsLibrary(h)})
 	return func() { d.mu.Lock(); removeHook(d.writes, k, id); d.mu.Unlock() }
 }
 
@@ -708,8 +743,9 @@ func (d *Dictionary) HookCount() int {
 }
 
 type hook[H any] struct {
-	id int
-	h  H
+	id  int
+	h   H
+	lib bool // marked by callback.Library: the library's own
 }
 
 // removeHook removes the hook with the id under k, deleting k when no
@@ -748,9 +784,18 @@ func (d *Dictionary) Watch(w Watcher) (cancel func()) {
 	id := d.nextW
 	d.nextW++
 	d.watchers[id] = w
+	lib := callback.IsLibrary(w)
+	if !lib {
+		d.appW++
+	}
 	return func() {
 		d.mu.Lock()
-		delete(d.watchers, id)
+		if _, ok := d.watchers[id]; ok {
+			delete(d.watchers, id)
+			if !lib {
+				d.appW--
+			}
+		}
 		d.mu.Unlock()
 	}
 }

@@ -310,7 +310,7 @@ func (p *Producer) Start() error {
 	return p.lc.Start(func(context.Context) (func(context.Context), error) {
 		var unwatch func()
 		if d := p.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, data []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, data []byte) {
 				x := canopen.DecodeUint(data)
 				switch {
 				case v.SubIndex != 0:
@@ -337,7 +337,7 @@ func (p *Producer) Start() error {
 					p.overflow, p.counter = n, 1
 					p.mu.Unlock()
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			if unwatch != nil {

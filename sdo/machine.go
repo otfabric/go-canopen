@@ -4,9 +4,11 @@ package sdo
 
 import (
 	"encoding/binary"
+	"log/slog"
 
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/odcode"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -31,9 +33,10 @@ const (
 // should repeat its acknowledgement. Messages to send go to out.
 type machine struct {
 	d *od.Dictionary
-	// guard, when set, runs the dictionary accesses, which call the
-	// application's hooks and watchers: it reports whether the access
-	// returned normally (else it fails with AbortGeneral).
+	// guard, when set, runs the dictionary accesses, which may call the
+	// application's hooks and watchers (on a goroutine of their own when
+	// they do): it reports whether the access returned normally (else it
+	// fails with AbortGeneral).
 	guard func(callback.Caller) bool
 	acc   access // the dictionary access in progress
 	g     callback.Guard
@@ -377,6 +380,22 @@ func (a *access) Call() {
 		a.err = a.m.d.Write(a.m.index, a.m.sub, a.data)
 	} else {
 		a.data, a.err = a.m.d.Read(a.m.index, a.m.sub)
+	}
+}
+
+// guarded sets the guard of a server's machine: an access that runs a
+// hook or watcher of the application runs on a goroutine of its own
+// (callback.Guard), one that runs none on the server's goroutine,
+// without the hand-off; both are logged on log when they do not return
+// normally.
+func (m *machine) guarded(log *slog.Logger) {
+	m.guard = func(c callback.Caller) bool {
+		if odcode.Runs(m.d, m.index, m.sub, m.acc.write) {
+			return m.g.Do(log, "dictionary hook", c)
+		}
+		fail := callback.Inline("dictionary hook", func() { c.Call() })
+		fail.Report(log)
+		return fail == nil
 	}
 }
 

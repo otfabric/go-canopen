@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
-	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -466,20 +465,21 @@ func TestEventHandlerFailureChangesNothing(t *testing.T) {
 
 // TestUnsetPathAllocations pins the allocations of an expedited upload
 // and download through the server's machine with no Authorizer and no
-// events: the decision points add nothing to the path, and the guarded
-// dictionary access allocates less than v0.6.4's (measured with go1.27.4
-// darwin/arm64).
+// events: the decision points add nothing to the path, and a dictionary
+// access that runs no hook or watcher of the application runs on the
+// server's goroutine, allocating less than v0.6.4's (measured with
+// go1.27.4 darwin/arm64).
 // The budgets of TestUnsetPathAllocations; v0.6.4 made 5 and 4.
 const (
-	allocsUpload   = 3
-	allocsDownload = 3
+	allocsUpload   = 2
+	allocsDownload = 2
 )
 
 func TestUnsetPathAllocations(t *testing.T) {
 	d := testDict(t)
 	m, r := newMachine(d, 1<<16, 16)
 	log := slog.New(slog.DiscardHandler)
-	m.guard = func(c callback.Caller) bool { return m.g.Do(log, "dictionary hook", c) }
+	m.guarded(log)
 	up := muxFrame(ccsInitiateUpload<<5, idxU8, 0, 0)
 	down := muxFrame(ccsInitiateDownload<<5|3<<2|3, idxU8, 0, 5)
 	r.out = make([]frame, 0, 4)

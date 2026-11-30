@@ -12,6 +12,7 @@ import (
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/goid"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -150,7 +151,7 @@ func (b *base) start(loop func()) error {
 		b.started = false
 		return errors.New("pdo: " + kind(b.transmit, b.n) + ": subscribe failed")
 	}
-	b.unwatch = b.d.Watch(b.watch)
+	b.unwatch = b.d.Watch(callback.Lib(b.watch))
 	b.wg.Go(func() {
 		b.run.Store(goid.ID())
 		loop()

@@ -226,7 +226,7 @@ func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machin
 		d: s.d, out: send, maxSize: s.cfg.maxSize, blkSize: u8(s.cfg.blkSize),
 		crcOK: s.cfg.crc, st: &s.st, c2s: s.c2s, s2c: s.s2c,
 	}
-	m.guard = func(c callback.Caller) bool { return m.g.Do(s.log, "dictionary hook", c) }
+	m.guarded(s.log)
 	if a := s.cfg.authorize; a != nil {
 		m.decide = func(req Request) error {
 			dctx, cancel := context.WithTimeout(ctx, s.cfg.timeout)

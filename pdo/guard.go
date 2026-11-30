@@ -9,15 +9,17 @@ import (
 
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/odcode"
 )
 
 // access is the dictionary access of one PDO: the writes of a received
 // PDO's mapped objects, or the reads of a transmitted one. The
-// dictionary's hooks and watchers are the application's code: the whole
-// access runs as one guarded call (callback.Guard), on a goroutine of its
-// own, so that one that calls runtime.Goexit does not end the PDO's
-// goroutine; inside it each object's access stops a panic of its own
-// (callback.Inline), so that the others are still accessed. The access
+// dictionary's hooks and watchers are the application's code: when the
+// access runs any (odcode.Runs), the whole access runs as one guarded
+// call (callback.Guard), on a goroutine of its own, so that one that
+// calls runtime.Goexit does not end the PDO's goroutine. Each object's
+// access stops a panic of its own (callback.Inline), so that the others
+// are still accessed. The access
 // is kept in the PDO and serialised by mu, so that it allocates nothing.
 type access struct {
 	mu   sync.Mutex
@@ -66,13 +68,28 @@ func (a *access) Call() {
 	}
 }
 
+// runsApp reports whether accessing the mapped objects runs the
+// application's code (odcode.Runs).
+func (a *access) runsApp() bool {
+	for _, e := range a.m {
+		if (a.read || !e.IsDummy()) && odcode.Runs(a.d, e.Index, e.SubIndex, !a.read) {
+			return true
+		}
+	}
+	return false
+}
+
 // run accesses the mapped objects of m; errs[i] is the error of object
 // i (nil when it succeeded). A read stops at the first error. A hook
 // that ends its goroutine fails the object it was called for and the
 // objects after it.
 func (a *access) run(m Mapping, vals [][]byte, errs []error, read bool) {
 	a.m, a.vals, a.errs, a.i, a.read = m, vals, errs, 0, read
-	if !a.g.Do(a.log, "dictionary hook", a) {
+	if !a.runsApp() {
+		// No hook or watcher of the application: on the PDO's
+		// goroutine, without the hand-off (Call stops a panic).
+		a.Call()
+	} else if !a.g.Do(a.log, "dictionary hook", a) {
 		for ; a.i < len(m); a.i++ {
 			errs[a.i] = errGeneral
 		}

@@ -447,13 +447,13 @@ func (r *GuardResponder) Start() error {
 		}
 		var unwatch func()
 		if d := r.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, _ []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, _ []byte) {
 				if v.Index == od.IndexGuardTime || v.Index == od.IndexLifeTimeFactor {
 					gt, _ := d.GetUint(od.IndexGuardTime, 0)
 					lf, _ := d.GetUint(od.IndexLifeTimeFactor, 0)
 					r.SetLifeGuarding(millis(gt), lifeFactor(lf))
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			defer func() { _ = sub.Close() }()

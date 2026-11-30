@@ -148,7 +148,7 @@ func (c *Consumer) Start() error {
 		return err
 	}
 	c.started = true
-	c.unwatch = c.d.Watch(c.watch)
+	c.unwatch = c.d.Watch(callback.Lib(c.watch))
 	c.wg.Go(func() {
 		c.runID.Store(goid.ID())
 		c.run()
@@ -355,7 +355,7 @@ func (c *Consumer) handle(mode Mode, m Message) {
 	// The write runs the dictionary's write hooks and watchers, which are
 	// the application's code.
 	err = canopen.AbortGeneral
-	callback.Do(c.log, "dictionary hook", func() { err = c.d.Write(index, sub, data) })
+	callback.Access(c.log, c.d, index, sub, true, func() { err = c.d.Write(index, sub, data) })
 	if err != nil {
 		c.st.writeErrors.Add(1)
 		c.log.Debug("write", "mpdo", m, "err", err)

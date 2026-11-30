@@ -20,7 +20,8 @@ the operation has any effect, and report each decision. CAN frames carry
 no sender: every identity a decision sees is claimed by the peer
 (SECURITY.md, "No peer identity"). The application code the services
 call now runs on a goroutine of its own, so that one calling
-`runtime.Goexit` no longer stops the service. One breaking change in
+`runtime.Goexit` no longer stops the service; an access of the
+dictionary that runs none stays on the service's goroutine. One breaking change in
 `node.New` (below).
 
 ### Breaking
@@ -69,18 +70,23 @@ call now runs on a goroutine of its own, so that one calling
 ### Changed
 
 - Handlers, dictionary hooks and watchers, decisions, the clock of
-  `pdo.WithClock` and the log handler that a service calls run on a
-  goroutine of their own while the service waits. One that calls
+  `pdo.WithClock` and the log handler of the application that a service
+  calls run on a goroutine of their own while the service waits. One that calls
   `runtime.Goexit` ends that goroutine, is logged like a panic, and the
   service goes on; before, it ended the service's goroutine (an SDO
   server then answered nothing until the next reset, an NMT slave
   executed no further command). A PDO's dictionary access runs as one
   such call per PDO: a hook that panics fails its object, one that calls
-  `runtime.Goexit` its object and the objects mapped after it. The call
-  costs a goroutine hand-off; allocations are pinned
-  (`sdo.TestUnsetPathAllocations`: 3 per upload and per download, 5
-  and 4 in v0.6.4; `pdo.TestUnsetPathAllocations`: 10 per received PDO
-  and 5 per transmitted one, 9 and 4 in v0.6.4).
+  `runtime.Goexit` its object and the objects mapped after it. Such a
+  call costs a goroutine hand-off (microseconds). A dictionary access
+  that runs no hook or watcher of the application (the library's own
+  watchers do not count) is no such call: an SDO, USDO or MPDO access,
+  or a PDO's, of an object without hooks runs on the service's
+  goroutine as before, and so does a node's own SYNC handler, which
+  passes the SYNC to the PDOs. Allocations are pinned
+  (`sdo.TestUnsetPathAllocations`: 2 per upload and per download, 5
+  and 4 in v0.6.4; `pdo.TestUnsetPathAllocations`: 9 per received PDO
+  and 4 per transmitted one, as in v0.6.4).
 - The default loggers of the services discard with `slog.DiscardHandler`.
 - `nmt.SlaveStats.Commands` counts the commands addressed to the node,
   executed unless refused (without an Authorizer: as before).
@@ -131,7 +137,9 @@ call now runs on a goroutine of its own, so that one calling
   `pdo.TestClockGuarded`, `callback.TestLoggerGoexit`), and the
   `internal/callback` and `internal/goid` units at full coverage.
 - Allocation budgets of the unset hot path (`sdo` and `pdo`
-  `TestUnsetPathAllocations`).
+  `TestUnsetPathAllocations`); which accesses run the application's code
+  (`od.TestRunsApp`, `callback.TestAccess`), and a node's SYNC handler on
+  the consumer's goroutine (`sync.TestLibraryHandlerInline`).
 - End to end on the virtual bus: `TestScenariosVirtual/Authorization`
   (SDO, NMT and USDO decision points between a master and nodes; also
   over SocketCAN where vcan0 exists).

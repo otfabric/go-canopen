@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -83,11 +84,11 @@ func (p *HeartbeatProducer) Start() error {
 	return p.lc.Start(func(context.Context) (func(context.Context), error) {
 		var unwatch func()
 		if d := p.cfg.dict; d != nil {
-			unwatch = d.Watch(func(v *od.Variable, data []byte) {
+			unwatch = d.Watch(callback.Lib(func(v *od.Variable, data []byte) {
 				if v.Index == od.IndexProducerHeartbeat && v.SubIndex == 0 {
 					p.SetPeriod(millis(canopen.DecodeUint(data)))
 				}
-			})
+			}))
 		}
 		return func(ctx context.Context) {
 			if unwatch != nil {
