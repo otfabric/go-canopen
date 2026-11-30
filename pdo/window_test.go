@@ -13,10 +13,11 @@ import (
 	"github.com/otfabric/go-canopen/od"
 )
 
-// fakeClock is a manual clock.
+// fakeClock is a manual clock that counts how often it was read.
 type fakeClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu    sync.Mutex
+	t     time.Time
+	reads int
 }
 
 func newFakeClock() *fakeClock { return &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)} }
@@ -24,7 +25,15 @@ func newFakeClock() *fakeClock { return &fakeClock{t: time.Date(2026, 1, 1, 0, 0
 func (c *fakeClock) now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.reads++
 	return c.t
+}
+
+// readCount returns how often the clock was read.
+func (c *fakeClock) readCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
 }
 
 func (c *fakeClock) advance(d time.Duration) {
@@ -132,7 +141,11 @@ func TestRPDOSyncWindow(t *testing.T) {
 	if u8(db, idxU8, 0) != 1 {
 		t.Fatal("not applied")
 	}
+	reads := clk.readCount()
 	send(2) // within the window
+	// The RPDO counts a PDO as received before it reads the clock to
+	// check the window: the clock moves on only after that read.
+	eventually(t, "window checked", func() bool { return clk.readCount() > reads })
 	clk.advance(2 * time.Millisecond)
 	send(3) // after it: discarded
 	rp.OnSync(0)

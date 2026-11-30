@@ -248,19 +248,24 @@ func runFDNetwork(t *testing.T, open opener) {
 }
 
 // runSyncWindow checks the synchronous window 0x1007: a synchronous RPDO
-// arriving after the window is discarded.
+// arriving after the window is discarded, one arriving within it is
+// applied at the next SYNC.
 func runSyncWindow(t *testing.T, open opener) {
 	ctx := nettest.Ctx(t)
 	m, _ := newMaster(t, open(t, false))
 	bus := open(t, false)
 	d := nettest.Dict(t, 5, nil)
 	must(t, d.SetUint(od.IndexSyncWindow, 0, 100_000))
-	n := startNode(t, open(t, false), d)
+	var ed enabled
+	n := startNode(t, open(t, false), d, ed.option())
 	waitNode(t, n, canopen.StatePreOperational)
 	must(t, m.ConfigurePDO(ctx, 5, false, 1, pdo.Config{COBID: 0x205, TransmissionType: 1,
 		Mapping: pdo.Mapping{{Index: nettest.IdxOut8, Bits: 8}}}))
 	must(t, m.StartNode(ctx, 5))
 	waitNode(t, n, canopen.StateOperational)
+	// The RPDO opens a window only once it is enabled, just after the
+	// state change: a SYNC before that opens none.
+	ed.wait(t)
 	send := func(v byte) {
 		f, _ := canbus.NewStandard(0x205, []byte{v})
 		must(t, bus.Send(ctx, &f))
@@ -269,10 +274,18 @@ func runSyncWindow(t *testing.T, open opener) {
 		must(t, m.SYNC().Send(ctx))
 		nettest.Eventually(t, 5*time.Second, "SYNC", func() bool { return n.Stats().SYNC.Received >= k })
 	}
+	// The window opens when the node receives the SYNC, before the test
+	// sees it counted, so a PDO sent 250 ms later arrives after the 100 ms
+	// window closed, however slow the runner.
 	syncs(1)
 	time.Sleep(250 * time.Millisecond)
 	send(7)
 	nettest.Eventually(t, 5*time.Second, "outside window", func() bool { return n.Stats().RPDO[1].OutsideWindow == 1 })
+	// Within the window: how soon a PDO sent after the SYNC arrives has no
+	// bound on a loaded runner, so the window is made longer than the test
+	// waits for anything (10 s); the node takes the new 0x1007 at the
+	// next SYNC.
+	must(t, d.SetUint(od.IndexSyncWindow, 0, 10_000_000))
 	syncs(2)
 	send(9)
 	nettest.Eventually(t, 5*time.Second, "received", func() bool { return n.Stats().RPDO[1].Received == 2 })
