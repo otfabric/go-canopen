@@ -20,6 +20,12 @@ import (
 
 // iterations returns the number of chaos seeds: def, or
 // CANOPEN_CHAOS_ITERATIONS (make chaos).
+//
+// The seeds of a monkey test run in parallel (each on networks of its
+// own): a seed spends nearly all its time in Fastscan listening windows,
+// where silence is the "no" answer, not on the CPU. Serially, 500 seeds
+// of TestMonkeyAssignAll (about 9 s each) and of TestMonkeyFastscanList
+// (about 4 s) took longer than the 60 minutes of make chaos.
 func iterations(def int) int {
 	if n, err := strconv.Atoi(os.Getenv("CANOPEN_CHAOS_ITERATIONS")); err == nil && n > 0 {
 		return n
@@ -84,6 +90,7 @@ func TestMonkeyAssignAll(t *testing.T) {
 	}
 	for _, seed := range seeds {
 		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
+			t.Parallel()
 			ctx := ctxT(t)
 			mb, sb, br := chaosNetwork(t, chaos.Config{Seed: seed, Drop: 0.08, Duplicate: 0.05}, 3)
 			m := startMaster(t, mb, WithTimeout(30*time.Millisecond), WithRetries(3), WithFastscanTimeout(6*time.Millisecond))
@@ -249,6 +256,7 @@ func TestMonkeyFastscanList(t *testing.T) {
 	checkLeaks(t)
 	for seed := int64(1); seed <= int64(iterations(1)); seed++ {
 		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
+			t.Parallel()
 			ctx := ctxT(t)
 			mb, sb, _ := chaosNetwork(t, chaos.Config{Seed: seed, Drop: 0.05, Duplicate: 0.05}, 2)
 			m := startMaster(t, mb, WithFastscanTimeout(6*time.Millisecond), WithFastscanRetries(2))
