@@ -45,6 +45,22 @@
 // (they are counted in [Stats].Suppressed; an error raised while stopped
 // is still recorded in 0x1001 and 0x1003).
 //
+// The node switches its services before its NMT slave takes a new state
+// (nmt.WithTransitionHandler), and the slave makes one transition at a
+// time: what reports the state ([Node.State], the heartbeat, node
+// guarding, the handler of [WithStateHandler]) is never ahead of the
+// services. Once the node reports Operational its PDOs run (a master
+// that sends process data on the Operational heartbeat loses none), and
+// once it reports any other state they have stopped; while a transition
+// runs, the node reports the state it leaves (CiA 301 v4.0.2 9.4.2.2.3:
+// "Transitioning to OPERATIONAL creates all PDOs"). A [Node.SetState]
+// returns once the state and its services switched. Enabling the PDOs
+// cannot fail: a PDO whose configuration is not usable (its mapping
+// refers to an object the dictionary lacks, for example) is inactive,
+// logged when the configuration is read ("PDO configuration not usable,
+// PDO inactive"), and the node enters Operational with the PDOs that are
+// usable, as CiA 301 has a PDO that is not valid not exist.
+//
 // # Resets
 //
 // After an NMT reset the services continue with the restored dictionary:

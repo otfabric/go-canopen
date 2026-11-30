@@ -85,9 +85,9 @@ func waitValue(t *testing.T, d *od.Dictionary, index uint16, want uint64) {
 	})
 }
 
-// enabled reports when a node's services have been enabled for
-// Operational: the node's state handler runs after that, while the state
-// (and so the heartbeat) changes just before.
+// enabled reports when a node's state handler ran for Operational. Since
+// v0.8.0 the state (and so the heartbeat) changes only after the
+// services were switched too; the tests that use it keep it.
 type enabled struct{ op atomic.Bool }
 
 func (e *enabled) option() node.Option {

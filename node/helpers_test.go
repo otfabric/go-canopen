@@ -114,9 +114,10 @@ func waitState(t *testing.T, n *node.Node, st canopen.NMTState) {
 	nettest.Eventually(t, 5*time.Second, "node state "+st.String(), func() bool { return n.State() == st })
 }
 
-// enabled reports when a node's services have been enabled or disabled
-// for a state: the node's state handler runs after that, while the state
-// (and so the heartbeat) changes just before.
+// enabled reports when the node's state handler ran for a state. Since
+// v0.8.0 the state (and so the heartbeat) changes only after the
+// services were switched too, so waitState would do; the tests that use
+// it keep it.
 type enabled struct{ last atomic.Int32 }
 
 func (e *enabled) option() node.Option {

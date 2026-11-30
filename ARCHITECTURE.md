@@ -200,8 +200,14 @@ real node-ID (`deferred`), re-reading what they cached at construction
 
 ### NMT gating
 
-The NMT slave's state handler enables and disables the services as CiA
-301 table 79 requires:
+The NMT slave's transition handler (`nmt.WithTransitionHandler`)
+enables and disables the services as CiA 301 table 79 requires, before
+the slave takes the new state; the slave makes one transition at a time.
+So `Node.State`, the heartbeat producer and the guarding responder, which
+read the slave's state, and the node's state handler, which runs after
+the slave took it, never report a state whose services do not run yet
+(since v0.8.0; before, the slave took the state first and the node
+followed it in its state handler):
 
 | State | SDO server | PDOs | EMCY, SYNC, TIME producers | Heartbeat, guarding |
 |-------|------------|------|-----------------------------|---------------------|
@@ -210,7 +216,9 @@ The NMT slave's state handler enables and disables the services as CiA
 | Operational | yes | yes | yes | yes |
 | Stopped | no | no | suppressed (counted in `Stats.Suppressed`) | yes |
 
-The SDO server and the PDOs have `SetEnabled`. The EMCY, SYNC and TIME
+The SDO server and the PDOs have `SetEnabled`, which cannot fail: a PDO
+whose configuration is not usable is inactive from the moment its
+configuration is read, and the node enters Operational with the others. The EMCY, SYNC and TIME
 producers send through a *gated bus*: a `canopen.Bus` wrapper that drops
 (and counts) frames while the node is not Pre-operational or Operational,
 and that hands the node's own SYNC frames to its PDOs. The SDO server is

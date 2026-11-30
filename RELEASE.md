@@ -10,6 +10,33 @@ that version as the release notes. Add the section, headed exactly
 **Date:** 2026-12-01
 **Previous release:** v0.7.2
 
+### Behaviour changes
+
+- `node`, `nmt`: a node switches its services (SDO or USDO server,
+  PDOs, MPDOs) **before** its NMT slave takes the new state, no longer
+  after. `Node.State`, the heartbeat, node guarding and the handler of
+  `node.WithStateHandler` therefore report Operational only once the
+  PDOs run, and Pre-operational, Stopped or Initialising only once they
+  stopped; while a transition runs the node reports the state it leaves.
+  Before, the slave took the state and logged it, and the node enabled
+  the PDOs afterwards: a master that sent process data on the
+  Operational heartbeat could lose it (`TestStateFollowsServices` fails
+  without the change), and a SYNC in between opened no window (the
+  `SyncWindow` flake of #43). CiA 301 v4.0.2 9.4.2.2.3 ("Transitioning
+  to OPERATIONAL creates all PDOs") and Lely (`co_nmt_start_on_enter`:
+  services, then state, then indication) order it the same way.
+- `nmt.Slave` makes one state transition at a time: a state change by
+  another goroutine (an NMT command, `SetState`, `Reset`, the error
+  behaviour of 0x1029) waits until the running one took its state, and
+  `Node.SetState` returns once the state and its services switched.
+- Entering Operational has no failure: enabling a PDO cannot fail. A
+  PDO whose configuration is not usable (its mapping names an object the
+  dictionary lacks, for example; CiA 301 refuses such a mapping when it
+  is written) is inactive, logged when its configuration is read
+  ("PDO configuration not usable, PDO inactive"), and the node enters
+  Operational with the PDOs that are usable. This was already so; it is
+  now documented and tested (`TestOperationalWithUnusablePDO`).
+
 ### Fixed
 
 - `node` (CANopen FD), `usdo` server: a USDO request received after an
@@ -33,9 +60,17 @@ that version as the release notes. Add the section, headed exactly
 
 - `usdo`: `WithStopFence` (server option, see above) and
   `Server.Enabled`.
+- `nmt`: `WithTransitionHandler`, called for every state change of a
+  `Slave` before it takes the new state (the node switches its services
+  there). A handler that does not return normally is logged and the
+  slave takes the state all the same; it must not change the slave's
+  state.
 
 ### Documentation
 
+- LIMITATIONS.md, ARCHITECTURE.md, `node` package documentation: the
+  order of an NMT transition and its services, and what entering
+  Operational does with a PDO that is not usable.
 - LIMITATIONS.md: the USDO server is not fenced at an NMT reset command
   (unlike the SDO server): a request right after a reset command can be
   answered until the state change to Initialising disables the server.
@@ -53,6 +88,14 @@ that version as the release notes. Add the section, headed exactly
   and a USDO client (expedited, segmented and bulk transfers, stop,
   pre-operational and reset commands through a chaos bridge), with a
   slow log of the state change to Stopped. `make chaos` runs it.
+- `nmt`: the transition handler runs before the state is taken, while
+  the slave reports the old state and before the state handler; state
+  changes wait for each other; Close waits for a transition the slave's
+  goroutine runs. `node`: the RPDOs apply from the Operational heartbeat
+  and `Node.State` on and no longer from Stopped or Pre-operational on,
+  the state handler sees the services of its state, concurrent state
+  changes leave the services of the state that holds, Close from a
+  state handler and Close during state changes end cleanly.
 
 ---
 

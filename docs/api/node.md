@@ -30,6 +30,8 @@ The services follow writes of their objects while they run (an SDO write of 0x10
 
 As CiA 301 table 79 requires: in Pre-operational the SDO server answers and the PDOs are disabled; in Operational both run; in Stopped only NMT and error control (heartbeat, node guarding) remain, the SDO server (the USDO server of a CANopen FD node) ignores requests (from the stop command on, in the order the frames arrived), and EMCY, SYNC and TIME messages are not sent (they are counted in [Stats](#type-stats).Suppressed; an error raised while stopped is still recorded in 0x1001 and 0x1003).
 
+The node switches its services before its NMT slave takes a new state (nmt.WithTransitionHandler), and the slave makes one transition at a time: what reports the state ([Node.State](#func-node-state), the heartbeat, node guarding, the handler of [WithStateHandler](#func-withstatehandler)) is never ahead of the services. Once the node reports Operational its PDOs run (a master that sends process data on the Operational heartbeat loses none), and once it reports any other state they have stopped; while a transition runs, the node reports the state it leaves (CiA 301 v4.0.2 9.4.2.2.3: "Transitioning to OPERATIONAL creates all PDOs"). A [Node.SetState](#func-node-setstate) returns once the state and its services switched. Enabling the PDOs cannot fail: a PDO whose configuration is not usable (its mapping refers to an object the dictionary lacks, for example) is inactive, logged when the configuration is read ("PDO configuration not usable, PDO inactive"), and the node enters Operational with the PDOs that are usable, as CiA 301 has a PDO that is not valid not exist.
+
 #### Resets {#hdr-Resets}
 
 After an NMT reset the services continue with the restored dictionary: they follow the restored values like any other change (PDO COB-IDs, heartbeat period...), the heartbeat producer and the guarding responder take the new node-ID, the heartbeat consumer restarts its supervision (each node supervised by 0x1016 waits for its first heartbeat again), and the SDO server is renewed on the COB-IDs of 0x1200 (its counters restart). The error state restarts as well: the active errors and the history are cleared without an emergency message (the boot-up message tells the network about the reset); errors whose cause persists must be raised again. The drive of [WithDrive](#func-withdrive) does so for a drive fault after the boot-up.
@@ -127,8 +129,8 @@ type Node struct {
 	// identifier of the goroutine that steps the drive
 
 	// stMu serialises the enabling and disabling of the services for the
-	// NMT state: they follow the state the slave is in, whichever state
-	// change's handler runs last.
+	// NMT state; applied is the state they were last switched to, the
+	// state the slave takes (or took) in its transition (stMu).
 
 	// guards srv, stop, deferred and unhook
 

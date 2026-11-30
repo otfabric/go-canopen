@@ -73,7 +73,8 @@ type SlaveStats struct {
 // Slave is the NMT slave state machine of a node (CiA 301 7.3.2.2):
 // Initialising, then (after the boot-up message) Pre-operational, and the
 // transitions the NMT commands addressed to the node or to all nodes
-// request. Reset node and reset communication pass through Initialising,
+// request. It makes one transition at a time, and takes the new state
+// only after the handler of [WithTransitionHandler] returned. Reset node and reset communication pass through Initialising,
 // restore the dictionary areas, call the reset handler and send a new
 // boot-up message.
 //
@@ -92,6 +93,9 @@ type Slave struct {
 	// waiting for its turn ends at Close.
 	resetSem  chan struct{}
 	resetting atomic.Uint64 // identifier of the goroutine inside a reset
+	// trMu serialises the state transitions: the transition handler,
+	// then the new state.
+	trMu sync.Mutex
 
 	mu      sync.Mutex
 	node    canopen.NodeID
@@ -118,7 +122,8 @@ func checkNodeID(node canopen.NodeID) error {
 // NewSlave returns the NMT slave of a node, in state Initialising until
 // Start. node is 1..127, or [Unconfigured] for a device that waits for
 // its node-ID (LSS). Options: [WithLogger], [WithDictionary],
-// [WithStateHandler], [WithResetHandler], [WithFD].
+// [WithStateHandler], [WithTransitionHandler], [WithResetHandler],
+// [WithBootUpHandler], [WithAuthorizer], [WithCommandHandler], [WithFD].
 func NewSlave(bus canopen.Bus, node canopen.NodeID, opts ...Option) (*Slave, error) {
 	if err := checkNodeID(node); err != nil {
 		return nil, err
@@ -281,19 +286,30 @@ func (s *Slave) decide(cmd canopen.NMTCommand, node canopen.NodeID, at time.Time
 	return err == nil
 }
 
-// setState changes the state and calls the state handler on a change.
+// setState changes the state: the transition handler first, which
+// switches the node's services to the new state, then the state, which
+// State and the error control services report from then on, then the
+// state handler. Transitions are serialised: one that another goroutine
+// starts meanwhile waits until this one took its state.
 func (s *Slave) setState(to canopen.NMTState, cmd canopen.NMTCommand) {
+	s.trMu.Lock()
 	s.mu.Lock()
-	from := s.state
-	s.state = to
-	node := s.node
+	from, node := s.state, s.node
 	s.mu.Unlock()
 	if from == to {
+		s.trMu.Unlock()
 		return
 	}
+	sc := StateChange{Node: node, From: from, To: to, Command: cmd, Time: time.Now()}
+	if h := s.cfg.onTransit; h != nil {
+		callback.Do(s.cfg.log, "transition handler", func() { h(sc) })
+	}
+	s.mu.Lock()
+	s.state = to
+	s.mu.Unlock()
+	s.trMu.Unlock()
 	s.cfg.log.Info("nmt state", "node", int(node), "from", from.String(), "to", to.String())
 	if h := s.cfg.onState; h != nil {
-		sc := StateChange{Node: node, From: from, To: to, Command: cmd, Time: time.Now()}
 		callback.Do(s.cfg.log, "state handler", func() { h(sc) })
 	}
 }
