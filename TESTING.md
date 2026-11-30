@@ -108,9 +108,10 @@ corrupt) sits between peers:
 - `lss`: `TestMonkeyAssignAll`, `TestMonkeyFastscanList`: AssignAll never
   gives a node-ID twice, Fastscan never invents a device. Their seeds run
   in parallel (`make chaos` passes `-parallel=8`): a seed waits on Fastscan
-  listening windows (silence is "no"), about 9 s and 4 s per seed, and
-  500 seeds of each one after the other took more than the 60 minutes of
-  `make chaos`.
+  listening windows (silence is "no"), about 3.5 s per seed for each
+  (AssignAll took 8.5 s before v0.7.2, when a restarted selection widened
+  its window up to 8 times on every restart), and 500 seeds of each one
+  after the other took more than the 60 minutes of `make chaos`.
 - `usdo`: `TestChaos`, `TestChaosCorrupt` through a CAN FD chaos bridge
   (`internal/testbus.Chaos` with `virtual.WithFD()`): a transfer completes
   with the right data or fails with an abort or a timeout. The one

@@ -522,6 +522,88 @@ func TestFastscanWidened(t *testing.T) {
 	}
 }
 
+// late answers Fastscan as matcher(a) does, each acknowledgement after
+// delay: a slave (or a host) slower than the listening window.
+func late(t *testing.T, bus *canbus.Bus, a Address, delay time.Duration) {
+	t.Helper()
+	match := matcher(a)
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	responder(t, bus, func(f canbus.Frame) (canbus.Frame, bool) {
+		if r, ok := match(f); ok {
+			wg.Go(func() {
+				time.Sleep(delay)
+				_ = bus.Send(context.Background(), &r)
+			})
+		}
+		return canbus.Frame{}, false
+	})
+}
+
+// TestFastscanSelectLateSlave: a slave that answers every query after one
+// and a half windows is still identified. The first attempt fails (its
+// answers come in the next query's window); the restart measures the
+// answer time with its reset and listens twice that.
+func TestFastscanSelectLateSlave(t *testing.T) {
+	t.Parallel() // no leak check: goroutine counts are global
+	ctx := ctxT(t)
+	ports := testbus.Ports(t, 2)
+	m := startMaster(t, ports[0])
+	late(t, ports[1], testAddr, testWindow*3/2)
+	a, ok, err := m.FastscanSelect(ctx, FastscanOptions{})
+	if err != nil || !ok || a != testAddr {
+		t.Fatalf("%v %v %v, want %v", a, ok, err, testAddr)
+	}
+	if st := m.Stats(); st.Restarts == 0 {
+		t.Fatalf("found without a restart: %+v", st)
+	}
+}
+
+// TestFastscanRemeasure: the reset of a restarted identification sets the
+// window of the attempt from the answer times: the configured window for
+// a slave that answers in time (a restart after lost frames costs nothing
+// more), twice the longest answer time for a late one (the reset's, or an
+// earlier answer's, here slowest), at most maxWiden windows, and no
+// answer within maxWiden windows is no slave.
+func TestFastscanRemeasure(t *testing.T) {
+	const base = 5 * time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		delay    time.Duration
+		slowest  time.Duration
+		ok       bool
+		min, max time.Duration
+	}{
+		{"in time", 0, 0, true, base, base},
+		{"late", 3 * base, 0, true, 6 * base, maxWiden * base},
+		{"late before", 0, base * 3 / 2, true, 3 * base, 3 * base},
+		{"bounded", 0, maxWiden * base, true, maxWiden * base, maxWiden * base},
+		{"beyond the bound", 3 * maxWiden * base, 0, false, base, base},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := ctxT(t)
+			ports := testbus.Ports(t, 2)
+			m := startMaster(t, ports[0])
+			late(t, ports[1], testAddr, tc.delay)
+			s, err := m.begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.end()
+			fs := m.newFastscan(s, FastscanOptions{Timeout: base, Retries: -1})
+			fs.slowest = tc.slowest
+			ok, err := fs.remeasure()
+			if err != nil || ok != tc.ok {
+				t.Fatalf("%v %v, want %v", ok, err, tc.ok)
+			}
+			if fs.window < tc.min || fs.window > tc.max {
+				t.Fatalf("window %v, want %v..%v", fs.window, tc.min, tc.max)
+			}
+		})
+	}
+}
+
 // spread answers Fastscan for a peer that acknowledges every vendor,
 // product and revision query matching one of the values given for that
 // part, under any prefix, and never a serial-number query: values spread

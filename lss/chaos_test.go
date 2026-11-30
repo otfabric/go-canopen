@@ -24,8 +24,9 @@ import (
 // The seeds of a monkey test run in parallel (each on networks of its
 // own): a seed spends nearly all its time in Fastscan listening windows,
 // where silence is the "no" answer, not on the CPU. Serially, 500 seeds
-// of TestMonkeyAssignAll (about 9 s each) and of TestMonkeyFastscanList
-// (about 4 s) took longer than the 60 minutes of make chaos.
+// of TestMonkeyAssignAll (about 9 s each before v0.7.2, 3.5 s since) and
+// of TestMonkeyFastscanList (about 4 s) took longer than the 60 minutes
+// of make chaos.
 func iterations(def int) int {
 	if n, err := strconv.Atoi(os.Getenv("CANOPEN_CHAOS_ITERATIONS")); err == nil && n > 0 {
 		return n
