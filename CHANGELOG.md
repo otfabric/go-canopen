@@ -2,6 +2,17 @@
 
 Release notes with details are in [RELEASE.md](RELEASE.md).
 
+## v0.9.0 (2026-12-04)
+
+Behaviour change: a PDO's access of its mapped objects is a reservation,
+so `TPDO.Transmit` from a read hook of its own PDO fails with
+`canopen.ErrBusy` instead of deadlocking the PDO, the node's SYNC and
+`Close`; a SYNC sample that finds the access held counts in
+`WindowMissed`, events and remote requests in the new `Busy`. The node's
+own SYNC is processed off the SYNC producer, on a goroutine of its own,
+with coalesced SYNCs counted (`Stats.OwnSYNCCoalesced`). Policy 1.8:
+COP-2 closed, COP-1 contained. Migration notes in docs/upgrading.md.
+
 ## v0.8.0 (2026-12-01)
 
 Behaviour change: a node switches its services before its NMT slave

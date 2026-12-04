@@ -26,6 +26,11 @@ type RPDOStats struct {
 	// OutsideWindow counts synchronous PDOs discarded because they arrived
 	// after the synchronous window (0x1007) of the last SYNC had closed.
 	OutsideWindow uint64 `json:"outsideWindow"`
+	// Busy counts PDOs not applied because another access of the PDO's
+	// mapped objects was in progress (a write hook or watcher of the
+	// previous PDO, which then delivered this PDO by calling the RPDO's
+	// SYNC processing, for one).
+	Busy uint64 `json:"busy"`
 }
 
 // RPDO is a receive PDO of a device: it reads its parameters from the
@@ -70,10 +75,10 @@ type RPDO struct {
 	pending []ErrorEvent
 	winEnd  time.Time // end of the synchronous window of the last SYNC; zero: none
 	acc     access    // the writes of a received PDO
-	errs    []error   // their errors (under acc.mu)
+	errs    []error   // their errors (while acc is reserved)
 
 	st struct {
-		received, applied, ignored, short, long, overwritten, writeErrors, timeouts, outsideWindow atomic.Uint64
+		received, applied, ignored, short, long, overwritten, writeErrors, timeouts, outsideWindow, busy atomic.Uint64
 	}
 }
 
@@ -121,7 +126,7 @@ func (r *RPDO) Stats() RPDOStats {
 		Received: r.st.received.Load(), Applied: r.st.applied.Load(), Ignored: r.st.ignored.Load(),
 		Short: r.st.short.Load(), Long: r.st.long.Load(), Overwritten: r.st.overwritten.Load(),
 		WriteErrors: r.st.writeErrors.Load(), Timeouts: r.st.timeouts.Load(),
-		OutsideWindow: r.st.outsideWindow.Load(),
+		OutsideWindow: r.st.outsideWindow.Load(), Busy: r.st.busy.Load(),
 	}
 }
 
@@ -161,9 +166,28 @@ func (r *RPDO) apply(m Mapping, data []byte) {
 		return
 	}
 	// The writes run the dictionary's write hooks and watchers, which
-	// are the application's code.
+	// are the application's code. Another access in progress keeps the
+	// reservation: this PDO is not applied.
+	if !r.acc.reserve() {
+		r.st.busy.Add(1)
+		return
+	}
+	for _, f := range r.writeReserved(m, vals) {
+		r.st.writeErrors.Add(1)
+		r.log.Debug("write mapped object", "object", m[f.i], "err", f.err)
+	}
+	r.st.applied.Add(1)
+	if h := r.opt.onRx; h != nil {
+		callback.Do(r.log, "receive handler", func() { h(data) })
+	}
+}
+
+// writeReserved runs the writes with the reservation held and releases
+// it; it returns the objects the dictionary refused, or nil, so that
+// their errors are logged after the release.
+func (r *RPDO) writeReserved(m Mapping, vals [][]byte) (failed []writeFailure) {
 	a := &r.acc
-	a.mu.Lock()
+	defer a.release()
 	if cap(r.errs) < len(m) {
 		r.errs = make([]error, len(m))
 	}
@@ -173,15 +197,16 @@ func (r *RPDO) apply(m Mapping, data []byte) {
 	a.run(m, vals, errs, false)
 	for i, err := range errs {
 		if err != nil {
-			r.st.writeErrors.Add(1)
-			r.log.Debug("write mapped object", "object", m[i], "err", err)
+			failed = append(failed, writeFailure{i, err})
 		}
 	}
-	a.mu.Unlock()
-	r.st.applied.Add(1)
-	if h := r.opt.onRx; h != nil {
-		callback.Do(r.log, "receive handler", func() { h(data) })
-	}
+	return failed
+}
+
+// writeFailure is a mapped object (by position) the dictionary refused.
+type writeFailure struct {
+	i   int
+	err error
 }
 
 // run is the service goroutine.

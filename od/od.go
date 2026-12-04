@@ -178,7 +178,10 @@ func (o *Object) Sub(sub uint8) *Variable {
 // a goroutine of their own, on which the access runs while the service's
 // goroutine waits for it. The dictionary holds no lock while they run:
 // they may call the dictionary, and the service, whose other work waits
-// until they return, so they must not block for long. A hook may close
+// until they return, so they must not block for long. A PDO's access of
+// its mapped objects is a reservation: a call that would access the same
+// PDO's objects again while it is held (TPDO.Transmit of its own PDO from
+// a read hook) fails at once with [canopen.ErrBusy] instead of waiting. A hook may close
 // the service that runs it, or its node (see the Close of that service).
 // A hook or watcher that panics or calls runtime.Goexit ends the
 // application's own call as it would end any call; when a service made

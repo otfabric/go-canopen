@@ -5,6 +5,43 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.9.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.8.0
+
+### Summary
+
+A read hook that transmits its own TPDO no longer deadlocks the PDO, the
+node's SYNC production and `Close`, and the node's SYNC producer no longer
+runs the PDOs' hooks and handlers, so a slow hook does not stop SYNC for
+the whole network. Migration notes: [docs/upgrading.md](docs/upgrading.md#to-v090).
+
+Policy 1.8 review (otfabric/engineering `audit/reviews/policy-1.8/go-canopen.md`):
+this release closes COP-2 and contains COP-1 (the producer half only:
+hooks and handlers still run on the PDO, TPDO and SYNC consumer
+goroutines; layer-2 sampling and layer-4 delivery are staged). COP-3 to
+COP-11 stay open; the repository's policy pin is unchanged.
+
+### Breaking
+
+- `pdo`: **Behaviour change**: a PDO's access of its mapped objects is a reservation. `TPDO.Transmit` fails at once with an error wrapping `canopen.ErrBusy`, sending nothing, while another access of the same PDO is in progress (a SYNC's sample, a remote request, an event, another `Transmit`, or the read hook that called it); before, it waited. A SYNC whose sample finds the access held is discarded and counted in `TPDOStats.WindowMissed`; an event or remote request, in the new `TPDOStats.Busy`; an RPDO application, in the new `RPDOStats.Busy`.
+- `node`: **Behaviour change**: the PDOs process the node's own SYNC on a goroutine of their own, not on the SYNC producer's. Its synchronous window is measured from the SYNC's transmission. SYNCs produced while the PDOs still process an earlier one are coalesced (only the latest waits) and counted in the new `Stats.OwnSYNCCoalesced`.
+
+### Fixed
+
+- `pdo`: `TPDO.Transmit` from a read hook of a mapped object, which the hook contract allows, deadlocked the PDO for good, and with it the node's SYNC production and `Node.Close` (COP-2, Critical). The inner call now fails with `canopen.ErrBusy`; no goroutine identity is involved.
+- `node`: one read hook that blocked in the processing of the node's own SYNC stopped the node's SYNC production for the whole network (COP-1). The producer now only sends and signals; it keeps its period, and the hand-off allocates nothing.
+- `pdo`: an RPDO's write errors are logged after the access is released, not while it is held.
+
+### Tests
+
+- `pdo`: `TestTransmitFromReadHook` (C2), `TestCrossTransmitFromReadHooks` (C3), `TestSyncSampleFindsAccessHeld`, `TestEventFindsAccessHeld`, `TestRemoteRequestFindsAccessHeld`, `TestRPDOApplyFindsAccessHeld` (C1), `TestCloseFromReadHook` (C4), `TestReservationReleasedAfterFailure` (C10); `TestUnsetPathAllocations` unchanged (C12).
+- `node`: `TestOwnSyncKeepsPeriodWhileHookBlocks` (C1, in a synctest bubble: 9 SYNCs in 95 ms while a read hook blocks, 8 coalesced), `TestOwnSyncHookClosesNode` (C4), `TestOwnSyncAllocations` (C12).
+- Not met: C11. `Node.Close` still waits without bound for a hook that blocks (COP-3).
+
+---
+
 ## v0.8.0
 
 **Date:** 2026-12-01

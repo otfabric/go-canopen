@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/otfabric/go-canopen/emcy"
 	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/goid"
+	"github.com/otfabric/go-canopen/internal/lifecycle"
 	"github.com/otfabric/go-canopen/lss"
 	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/od"
@@ -110,6 +112,25 @@ type Node struct {
 
 	storeMu sync.Mutex // serialises parameter saves and restores
 	unhook  []func()   // removes the dictionary hooks the node registered
+
+	// The PDOs' processing of the node's own SYNC runs on a goroutine of
+	// its own (ownSyncs), not on the SYNC producer's: the producer only
+	// sends and signals. One SYNC waits at most (syncPend); a newer one
+	// replaces it and the replaced one is counted (syncCoalesced).
+	ownSyncs      lifecycle.Service
+	syncMu        sync.Mutex
+	syncPend      ownSyncEvent
+	syncHas       bool
+	syncSig       chan struct{} // one slot
+	syncCoalesced atomic.Uint64
+	syncWindow    atomic.Int64 // 0x1007 in µs, kept by a watcher, so that ownSync reads it without allocating
+}
+
+// ownSyncEvent is a SYNC the node produced, waiting for its PDO
+// processing.
+type ownSyncEvent struct {
+	counter   uint8
+	windowEnd time.Time // the end of its synchronous window, from its transmission; zero: none
 }
 
 // New returns a node for the dictionary d on bus. The node-ID is the
@@ -265,6 +286,9 @@ func (n *Node) build(id canopen.NodeID) error {
 		}
 	}
 	if n.has(od.IndexCOBIDSync, od.IndexCyclePeriod, od.IndexSyncOverflow) {
+		n.syncSig = make(chan struct{}, 1)
+		n.setSyncWindow()
+		n.unhook = append(n.unhook, n.d.Watch(callback.Lib(n.watchSyncWindow)))
 		if n.syncP, err = syncobj.NewProducer(n.gated(n.ownSync), sopts...); err != nil {
 			return err
 		}
@@ -412,7 +436,7 @@ func (n *Node) startProtocol() error {
 		svcs = append(svcs, n.syncC)
 	}
 	if n.syncP != nil {
-		svcs = append(svcs, n.syncP)
+		svcs = append(svcs, ownSyncService{n}, n.syncP)
 	}
 	if n.timeC != nil {
 		svcs = append(svcs, n.timeC, n.timeP)
@@ -520,6 +544,7 @@ func (n *Node) closeServices() {
 	if n.syncP != nil {
 		_ = n.syncP.Close()
 	}
+	n.ownSyncs.Close()
 	if n.syncC != nil {
 		_ = n.syncC.Close()
 	}
@@ -887,39 +912,105 @@ func (n *Node) onSync(ev syncobj.Event) {
 		}
 		cancel()
 	}
-	n.syncPDOs(ev.Counter, ev.WindowEnd, true)
+	n.syncPDOs(ev.Counter, ev.WindowEnd)
 }
 
-// ownSync processes a SYNC this node produced.
+// ownSync is called on the SYNC producer's goroutine for each SYNC this
+// node sent. It only hands the SYNC to the node's SYNC processing
+// (runOwnSyncs) and returns: the producer runs no application code, so a
+// dictionary hook or handler of a PDO that blocks does not delay the
+// network's SYNC. A SYNC that finds the previous one still waiting
+// replaces it, and the replaced one is counted in
+// [Stats.OwnSYNCCoalesced]. It allocates nothing.
 func (n *Node) ownSync(f *canbus.Frame) {
 	var counter uint8
 	if f.Len > 0 {
 		counter = f.Data[0]
 	}
-	n.syncPDOs(counter, time.Time{}, false)
+	ev := ownSyncEvent{counter: counter, windowEnd: n.windowEnd()}
+	n.syncMu.Lock()
+	if n.syncHas {
+		n.syncCoalesced.Add(1)
+	}
+	n.syncPend, n.syncHas = ev, true
+	n.syncMu.Unlock()
+	select {
+	case n.syncSig <- struct{}{}:
+	default: // signalled already
+	}
+}
+
+// setSyncWindow takes the synchronous window length (0x1007, µs) from
+// the dictionary: 0 (no window) when the object is absent or its value
+// does not fit its UNSIGNED32, as the PDOs read it.
+func (n *Node) setSyncWindow() {
+	x, err := n.d.GetUint(od.IndexSyncWindow, 0)
+	if err != nil || x > math.MaxUint32 {
+		x = 0
+	}
+	n.syncWindow.Store(int64(x))
+}
+
+// watchSyncWindow follows changes of 0x1007.
+func (n *Node) watchSyncWindow(v *od.Variable, _ []byte) {
+	if v.Index == od.IndexSyncWindow {
+		n.setSyncWindow()
+	}
+}
+
+// windowEnd returns the end of the synchronous window (0x1007) of a SYNC
+// sent now, or the zero time when no window is configured.
+func (n *Node) windowEnd() time.Time {
+	us := n.syncWindow.Load()
+	if us == 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(us) * time.Microsecond)
+}
+
+// ownSyncService starts the goroutine that processes the node's own
+// SYNCs.
+type ownSyncService struct{ n *Node }
+
+func (s ownSyncService) Start() error {
+	return s.n.ownSyncs.Start(func(context.Context) (func(context.Context), error) {
+		return s.n.runOwnSyncs, nil
+	})
+}
+
+// runOwnSyncs passes each SYNC the node sent to its PDOs, the latest one
+// when several came while the PDOs processed one.
+func (n *Node) runOwnSyncs(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.syncSig:
+		}
+		n.syncMu.Lock()
+		ev, ok := n.syncPend, n.syncHas
+		n.syncHas = false
+		n.syncMu.Unlock()
+		if ok {
+			n.syncPDOs(ev.counter, ev.windowEnd)
+		}
+	}
 }
 
 // syncPDOs passes a SYNC to the PDOs: RPDOs apply their buffered data
-// first, then the TPDOs sample and send. A received SYNC carries the end
-// of its synchronous window (0x1007, measured from its reception); the
-// node's own SYNC opens the window now.
-func (n *Node) syncPDOs(counter uint8, windowEnd time.Time, received bool) {
+// first, then the TPDOs sample and send, within the SYNC's synchronous
+// window (0x1007), which ends at windowEnd (zero: no window): measured
+// from the reception of a received SYNC and from the transmission of the
+// node's own.
+func (n *Node) syncPDOs(counter uint8, windowEnd time.Time) {
 	if n.slave.State() != canopen.StateOperational {
 		return
 	}
 	for _, r := range n.rpdos {
-		if received {
-			r.OnSyncWindow(counter, windowEnd)
-		} else {
-			r.OnSync(counter)
-		}
+		r.OnSyncWindow(counter, windowEnd)
 	}
 	for _, t := range n.tpdos {
-		if received {
-			t.OnSyncWindow(counter, windowEnd)
-		} else {
-			t.OnSync(counter)
-		}
+		t.OnSyncWindow(counter, windowEnd)
 	}
 }
 
