@@ -150,13 +150,15 @@ func run() error {
 			return err
 		}
 	}
-	// The node enables its PDOs right after it reports Operational.
+	// The node enables its PDOs right after it reports Operational, and
+	// the event-driven TPDO sends itself when enabled: until that
+	// transmission is done, Transmit finds its mapped objects in use.
 	for {
 		err := n.TPDO(1).Transmit(ctx)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, pdo.ErrDisabled) {
+		if !errors.Is(err, pdo.ErrDisabled) && !errors.Is(err, canopen.ErrBusy) {
 			return err
 		}
 		time.Sleep(time.Millisecond)
