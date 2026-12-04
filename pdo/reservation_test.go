@@ -182,6 +182,32 @@ func TestRemoteRequestFindsAccessHeld(t *testing.T) {
 	eventually(t, "the request answered", func() bool { return tp.Stats().Sent == 1 })
 }
 
+// TestRemoteRequestReadFails: a remote request whose read fails sends
+// nothing and releases the reservation; the next request is answered.
+func TestRemoteRequestReadFails(t *testing.T) {
+	a, b := testbus.Pair(t)
+	d := device(t, 5)
+	configure(t, d, true, 1, Config{COBID: 0x185, TransmissionType: TransRTR, Mapping: Mapping{{idxU8, 0, 8}}})
+	var fail atomic.Bool
+	fail.Store(true)
+	d.OnRead(idxU8, 0, func(_ *od.Variable, stored []byte) ([]byte, error) {
+		if fail.Load() {
+			return nil, canopen.AbortHardware
+		}
+		return stored, nil
+	})
+	tp := newTPDO(t, a, d, 1)
+	tp.SetEnabled(true)
+	sendRTR(t, b, 0x185, 1)
+	eventually(t, "the read error counted", func() bool { return tp.Stats().ReadErrors == 1 })
+	fail.Store(false)
+	sendRTR(t, b, 0x185, 1)
+	eventually(t, "the request answered", func() bool { return tp.Stats().Sent == 1 })
+	if st := tp.Stats(); st.Busy != 0 || st.ReadErrors != 1 {
+		t.Errorf("%+v", st)
+	}
+}
+
 // TestCloseFromReadHook (C4): a read hook closes its TPDO during a SYNC
 // sample; Close returns, and the sample is not sent.
 func TestCloseFromReadHook(t *testing.T) {
@@ -303,7 +329,8 @@ func deadline(*testing.T) time.Time { return time.Now().Add(time.Hour) }
 func TestTransmitShortReadReleases(t *testing.T) {
 	a, _ := testbus.Pair(t)
 	d := device(t, 5)
-	configure(t, d, true, 1, Config{COBID: 0x185, TransmissionType: 255, Mapping: Mapping{{idxI16, 0, 16}}})
+	// Synchronous: enabling sends nothing, so only Transmit reads.
+	configure(t, d, true, 1, Config{COBID: 0x185, TransmissionType: 1, Mapping: Mapping{{idxI16, 0, 16}}})
 	var short atomic.Bool
 	short.Store(true)
 	d.OnRead(idxI16, 0, func(_ *od.Variable, stored []byte) ([]byte, error) {

@@ -154,7 +154,8 @@ func TestFDEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "RPDO applied", func() bool { return u8(db, idxBytes, 64) == 128 })
-	<-done
+	<-done // the transmission when enabled
+	<-done // Transmit's
 	if len(got) != 64 || got[0] != 2 {
 		t.Errorf("received % X", got)
 	}

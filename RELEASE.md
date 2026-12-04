@@ -36,7 +36,7 @@ COP-11 stay open; the repository's policy pin is unchanged.
 
 ### Tests
 
-- `pdo`: `TestTransmitFromReadHook` (C2), `TestCrossTransmitFromReadHooks` (C3), `TestSyncSampleFindsAccessHeld`, `TestEventFindsAccessHeld`, `TestRemoteRequestFindsAccessHeld`, `TestRPDOApplyFindsAccessHeld` (C1), `TestCloseFromReadHook` (C4), `TestReservationReleasedAfterFailure` (C10), `TestTransmitShortReadReleases`; `TestUnsetPathAllocations` unchanged (C12).
+- `pdo`: `TestTransmitFromReadHook` (C2), `TestCrossTransmitFromReadHooks` (C3), `TestSyncSampleFindsAccessHeld`, `TestEventFindsAccessHeld`, `TestRemoteRequestFindsAccessHeld`, `TestRPDOApplyFindsAccessHeld` (C1), `TestCloseFromReadHook` (C4), `TestReservationReleasedAfterFailure` (C10), `TestTransmitShortReadReleases`, `TestRemoteRequestReadFails`; `TestUnsetPathAllocations` unchanged (C12).
 - `node`: `TestOwnSyncKeepsPeriodWhileHookBlocks` (C1, in a synctest bubble: 9 SYNCs in 95 ms while a read hook blocks, 8 coalesced), `TestOwnSyncHookClosesNode` (C4), `TestOwnSyncAllocations` (C12), `TestSyncWindowAbsentOrOutOfRange`.
 - Not met: C11. `Node.Close` still waits without bound for a hook that blocks (COP-3).
 
