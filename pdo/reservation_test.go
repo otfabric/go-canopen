@@ -296,3 +296,35 @@ func sendRTR(t *testing.T, b canopen.Bus, id uint32, dlc uint8) {
 // deadline is the end of a synchronous window that does not close
 // during a test.
 func deadline(*testing.T) time.Time { return time.Now().Add(time.Hour) }
+
+// TestTransmitShortReadReleases: a read hook returns fewer bytes than its
+// mapping entry needs. Transmit fails, the read error is counted, and the
+// reservation is released: the next Transmit reads again.
+func TestTransmitShortReadReleases(t *testing.T) {
+	a, _ := testbus.Pair(t)
+	d := device(t, 5)
+	configure(t, d, true, 1, Config{COBID: 0x185, TransmissionType: 255, Mapping: Mapping{{idxI16, 0, 16}}})
+	var short atomic.Bool
+	short.Store(true)
+	d.OnRead(idxI16, 0, func(_ *od.Variable, stored []byte) ([]byte, error) {
+		if short.Load() {
+			return stored[:1], nil
+		}
+		return stored, nil
+	})
+	tp := newTPDO(t, a, d, 1)
+	tp.SetEnabled(true)
+	if err := tp.Transmit(ctx(t)); err == nil || errors.Is(err, canopen.ErrBusy) {
+		t.Fatalf("Transmit of a short value: %v", err)
+	}
+	if st := tp.Stats(); st.ReadErrors != 1 || st.Sent != 0 {
+		t.Fatalf("%+v, want 1 read error", st)
+	}
+	short.Store(false)
+	if err := tp.Transmit(ctx(t)); err != nil {
+		t.Fatalf("Transmit after the failure: %v", err)
+	}
+	if err := tp.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -147,6 +147,9 @@ func TestFDEndToEnd(t *testing.T) {
 		_ = da.SetUint(idxBytes, uint8(i), uint64(i*2))
 	}
 	tp.SetEnabled(true)
+	// Enabling the event-driven TPDO sends it from its goroutine; a
+	// Transmit meanwhile would find its mapped objects in use (ErrBusy).
+	eventually(t, "TPDO sent when enabled", func() bool { return tp.Stats().Sent == 1 })
 	if err := tp.Transmit(ctx(t)); err != nil {
 		t.Fatal(err)
 	}
