@@ -18,7 +18,7 @@ Package master is a CANopen network manager (an NMT master with the services a C
 
 #### Events {#hdr-Events}
 
-Everything the master observes is delivered as an [Event](#type-event) to the single handler of [WithEventHandler](#func-witheventhandler): boot-ups, state changes, heartbeat losses and resumptions (of nodes supervised with [Master.Monitor](#func-master-monitor) or a boot configuration), emergency messages and the end of boot procedures. Events are delivered in order, one at a time, on a goroutine of the master's own through a queue, so the handler may use the master (SDO, NMT) without stalling the network services. It may call [Master.Close](#func-master-close), which then does not wait for that goroutine; a handler that does not return normally is logged with its stack, and the next event is delivered. The bus-driven events (EventBootUp, EventStateChange, EventEMCY) are bounded ([WithEventQueue](#func-witheventqueue)): when the handler does not keep up the oldest of them is dropped and counted in [Stats](#type-stats).EventsDropped. The results of the master's own processes and the supervision events are never dropped.
+Everything the master observes is delivered as an [Event](#type-event) to the single handler of [WithEventHandler](#func-witheventhandler): boot-ups, state changes, heartbeat losses and resumptions (of nodes supervised with [Master.Monitor](#func-master-monitor) or a boot configuration), emergency messages and the end of boot procedures. Events are delivered in order, one at a time, on a goroutine of the master's own through a queue, so the handler may use the master (SDO, NMT) without stalling the network services. It may call [Master.Close](#func-master-close), which then does not wait for that goroutine; a handler that does not return normally is logged with its stack, and the next event is delivered. The queues are bounded ([WithEventQueue](#func-witheventqueue)): when the handler does not keep up the oldest bus-driven event (EventBootUp, EventStateChange, EventEMCY) is dropped, a node's supervision event replaces the one of the same node and kind still waiting, and the results of the master's own processes are dropped only when their own queue is full; each is counted in [Stats](#type-stats).EventsDropped.
 
 #### SDO {#hdr-SDO}
 
@@ -190,7 +190,7 @@ DefaultBootTimeout bounds a boot procedure without BootConfig.Timeout.
 const DefaultEventQueue = 4096
 ```
 
-DefaultEventQueue is the number of bus-driven events (\[lossy]) the master holds for a handler that does not keep up, without [WithEventQueue](#func-witheventqueue).
+DefaultEventQueue is the number of bus-driven events (\[lossy]) the master holds for a handler that does not keep up, without [WithEventQueue](#func-witheventqueue), and the number of the other events.
 
 ## Variables
 
@@ -1015,7 +1015,7 @@ WithDictionary makes the master a CANopen device of its own, built from d with p
 func WithEventHandler(h func(Event)) Option
 ```
 
-WithEventHandler sets the function every [Event](#type-event) is delivered to. Events are delivered one at a time, in the order they occurred, on a goroutine of the master's own: the handler may call the master (SDO transfers, NMT commands). It may call [Master.Close](#func-master-close), which then does not wait for the goroutine the handler runs on: the events still queued are delivered after the handler returns. A handler that does not return normally is logged with its stack, and the next event is delivered. A slow handler delays later events, never the services. Events driven by bus frames (EventBootUp, EventStateChange, EventEMCY) wait in a bounded queue ([WithEventQueue](#func-witheventqueue)): when it is full the oldest of them is dropped and counted in [Stats](#type-stats).EventsDropped. The results of the master's own processes (boot, network boot, LSS, node error) and supervision events (heartbeat and guarding loss and resumption) are never dropped.
+WithEventHandler sets the function every [Event](#type-event) is delivered to. Events are delivered one at a time, in the order they occurred, on a goroutine of the master's own: the handler may call the master (SDO transfers, NMT commands). It may call [Master.Close](#func-master-close), which then does not wait for the goroutine the handler runs on: the events still queued are delivered after the handler returns. A handler that does not return normally is logged with its stack, and the next event is delivered. A slow handler delays later events, never the services. Events driven by bus frames (EventBootUp, EventStateChange, EventEMCY) wait in a bounded queue ([WithEventQueue](#func-witheventqueue)): when it is full the oldest of them is dropped and counted in [Stats](#type-stats).EventsDropped. The results of the master's own processes (boot, network boot, LSS) and the supervision events (heartbeat and guarding loss and resumption, node error) wait in a queue of their own of the same size. A node's supervision events are coalesced there: one that arrives while an earlier one of the same node and kind (heartbeat, guarding, node error) still waits replaces it, so the handler gets the latest, and the replaced one is counted in EventsDropped; when that queue is full its oldest event is dropped and counted too.
 
 #### func WithEventQueue
 
@@ -1023,7 +1023,7 @@ WithEventHandler sets the function every [Event](#type-event) is delivered to. E
 func WithEventQueue(n int) Option
 ```
 
-WithEventQueue sets how many bus-driven events (EventBootUp, EventStateChange, EventEMCY) the master holds for an event handler that does not keep up; n \<= 0 means DefaultEventQueue. When the queue is full the oldest of them is dropped, so that a flood of frames cannot grow the master's memory.
+WithEventQueue sets how many bus-driven events (EventBootUp, EventStateChange, EventEMCY), and how many other events, the master holds for an event handler that does not keep up; n \<= 0 means DefaultEventQueue. When a queue is full its oldest event is dropped, so that the master's memory stays bounded ([WithEventHandler](#func-witheventhandler)).
 
 #### func WithFD
 
@@ -1137,8 +1137,10 @@ type Stats struct {
 	SDO       map[canopen.NodeID]sdo.ClientStats `json:"sdo"`
 	LSS       lss.MasterStats                    `json:"lss"`
 	USDO      usdo.ClientStats                   `json:"usdo"` // WithFD or WithUSDOClient
-	// EventsDropped counts bus-driven events dropped from the full event
-	// queue of a handler that did not keep up ([WithEventQueue]).
+	// EventsDropped counts events dropped from a full event queue of a
+	// handler that did not keep up ([WithEventQueue]), and supervision
+	// events replaced by a later one of the same node and kind
+	// ([WithEventHandler]).
 	EventsDropped uint64 `json:"eventsDropped"`
 }
 ```

@@ -5,7 +5,8 @@ application. RELEASE.md lists every change.
 
 ## To v0.9.0
 
-Policy 1.8 of otfabric/engineering: COP-2 and the containment of COP-1.
+Policy 1.8 of otfabric/engineering: COP-2, COP-8 and the containment of
+COP-1.
 No exported identifier is removed or changed; `node.Stats` gains
 `OwnSYNCCoalesced`, `pdo.TPDOStats` and `pdo.RPDOStats` gain `Busy`.
 
@@ -54,3 +55,24 @@ producer keeps its period while a hook blocks.
   than the communication cycle period.
 - Hooks and handlers still run on the goroutine of a received SYNC (the
   SYNC consumer): that half of COP-1 is staged.
+
+### Every master event can be dropped or coalesced
+
+The results of the master's own processes (boot, network boot, LSS) and
+the supervision events (heartbeat and guarding loss and resumption, node
+error) were never dropped. They now wait in a queue of their own, bounded
+by `master.WithEventQueue` (default `master.DefaultEventQueue`, 4096),
+like the bus-driven events:
+
+- A node's supervision event replaces the one of the same node and kind
+  (heartbeat, guarding, node error) that still waits for the handler. The
+  handler gets the latest; it no longer sees every loss and resumption of
+  a node whose supervision changed while it was busy.
+- When the queue is full its oldest event is dropped.
+- Both are counted in `master.Stats.EventsDropped`.
+- `Master.Close` delivers at most the events still queued in both
+  bounded queues.
+
+An application that counted losses from the events: read the
+supervision state instead (`Master.State`, the heartbeat consumer's
+statistics in `Master.Stats`) and watch `EventsDropped`.

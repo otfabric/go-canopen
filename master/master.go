@@ -73,17 +73,22 @@ func WithLogger(l *slog.Logger) Option {
 // EventStateChange, EventEMCY) wait in a bounded queue ([WithEventQueue]):
 // when it is full the oldest of them is dropped and counted in
 // [Stats].EventsDropped. The results of the master's own processes (boot,
-// network boot, LSS, node error) and supervision events (heartbeat and
-// guarding loss and resumption) are never dropped.
+// network boot, LSS) and the supervision events (heartbeat and guarding
+// loss and resumption, node error) wait in a queue of their own of the
+// same size. A node's supervision events are coalesced there: one that
+// arrives while an earlier one of the same node and kind (heartbeat,
+// guarding, node error) still waits replaces it, so the handler gets the
+// latest, and the replaced one is counted in EventsDropped; when that
+// queue is full its oldest event is dropped and counted too.
 func WithEventHandler(h func(Event)) Option {
 	return func(c *config) { c.handler = h }
 }
 
 // WithEventQueue sets how many bus-driven events (EventBootUp,
-// EventStateChange, EventEMCY) the master holds for an event handler that
-// does not keep up; n <= 0 means [DefaultEventQueue]. When the queue is
-// full the oldest of them is dropped, so that a flood of frames cannot
-// grow the master's memory.
+// EventStateChange, EventEMCY), and how many other events, the master
+// holds for an event handler that does not keep up; n <= 0 means
+// [DefaultEventQueue]. When a queue is full its oldest event is dropped,
+// so that the master's memory stays bounded ([WithEventHandler]).
 func WithEventQueue(n int) Option {
 	return func(c *config) { c.eventQueue = n }
 }
@@ -635,8 +640,10 @@ type Stats struct {
 	SDO       map[canopen.NodeID]sdo.ClientStats `json:"sdo"`
 	LSS       lss.MasterStats                    `json:"lss"`
 	USDO      usdo.ClientStats                   `json:"usdo"` // WithFD or WithUSDOClient
-	// EventsDropped counts bus-driven events dropped from the full event
-	// queue of a handler that did not keep up ([WithEventQueue]).
+	// EventsDropped counts events dropped from a full event queue of a
+	// handler that did not keep up ([WithEventQueue]), and supervision
+	// events replaced by a later one of the same node and kind
+	// ([WithEventHandler]).
 	EventsDropped uint64 `json:"eventsDropped"`
 }
 

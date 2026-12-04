@@ -10,8 +10,11 @@ so `TPDO.Transmit` from a read hook of its own PDO fails with
 `Close`; a SYNC sample that finds the access held counts in
 `WindowMissed`, events and remote requests in the new `Busy`. The node's
 own SYNC is processed off the SYNC producer, on a goroutine of its own,
-with coalesced SYNCs counted (`Stats.OwnSYNCCoalesced`). Policy 1.8:
-COP-2 closed, COP-1 contained. Migration notes in docs/upgrading.md.
+with coalesced SYNCs counted (`Stats.OwnSYNCCoalesced`). Every event
+queue of the master is bounded (`WithEventQueue`); a node's supervision
+events are coalesced per kind and the replaced ones counted in
+`Stats.EventsDropped`. Policy 1.8: COP-2 and COP-8 closed, COP-1
+contained. Migration notes in docs/upgrading.md.
 
 ## v0.8.0 (2026-12-01)
 
