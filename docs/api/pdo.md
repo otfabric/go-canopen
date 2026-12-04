@@ -599,7 +599,7 @@ type RPDO struct {
 
 	// end of the synchronous window of the last SYNC; zero: none
 	// the writes of a received PDO
-	// their errors (under acc.mu)
+	// their errors (while acc is reserved)
 
 }
 ```
@@ -699,6 +699,11 @@ type RPDOStats struct {
 	// OutsideWindow counts synchronous PDOs discarded because they arrived
 	// after the synchronous window (0x1007) of the last SYNC had closed.
 	OutsideWindow uint64 `json:"outsideWindow"`
+	// Busy counts PDOs not applied because another access of the PDO's
+	// mapped objects was in progress (a write hook or watcher of the
+	// previous PDO, which then delivered this PDO by calling the RPDO's
+	// SYNC processing, for one).
+	Busy uint64 `json:"busy"`
 }
 ```
 
@@ -754,7 +759,7 @@ type TPDO struct {
 
 	// event timer deadline
 	// the reads of a transmission
-	// their errors (under acc.mu)
+	// their errors (while acc is reserved)
 
 }
 ```
@@ -849,7 +854,7 @@ Stats returns a snapshot of the counters.
 func (t *TPDO) Transmit(ctx context.Context) error
 ```
 
-Transmit reads the mapped objects and sends the TPDO now, whatever its transmission type and inhibit time. It fails with ErrDisabled or ErrInactive when the TPDO cannot be sent, and with [canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed) after Close.
+Transmit reads the mapped objects and sends the TPDO now, whatever its transmission type and inhibit time. It fails with ErrDisabled or ErrInactive when the TPDO cannot be sent, with [canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed) after Close, and with [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy), at once and sending nothing, while another access of the mapped objects is in progress: a SYNC's sample, a remote request, an event, another Transmit, or the read hook that called it (hooks may call the service, but a read hook's Transmit of its own PDO always fails this way).
 
 #### func (TPDO) Trigger
 
@@ -873,6 +878,12 @@ type TPDOStats struct {
 	// WindowMissed counts synchronous transmissions discarded because the
 	// synchronous window (0x1007) closed before they were sent.
 	WindowMissed uint64 `json:"windowMissed"`
+	// Busy counts event-driven and remote-request transmissions not made
+	// because another access of the PDO's mapped objects (a SYNC, a
+	// Transmit, a remote request) was in progress; that access sends the
+	// PDO. A SYNC that finds it in progress counts in WindowMissed, and
+	// Transmit fails with canopen.ErrBusy.
+	Busy uint64 `json:"busy"`
 }
 ```
 

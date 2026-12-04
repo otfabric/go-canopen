@@ -131,13 +131,13 @@ func (e Event) String() string {
 
 // DefaultEventQueue is the number of bus-driven events ([lossy]) the
 // master holds for a handler that does not keep up, without
-// [WithEventQueue].
+// [WithEventQueue], and the number of the other events.
 const DefaultEventQueue = 4096
 
 // lossy reports whether events of kind k come straight from frames on the
 // bus, at a rate a device (or a flood) sets: boot-up, state change and
-// EMCY. They are the ones [WithEventQueue] bounds. The others report the
-// master's own processes or supervision timeouts and are never dropped.
+// EMCY. The others report the master's own processes or a node's
+// supervision; they wait in a queue of their own, also bounded.
 func lossy(k EventKind) bool {
 	switch k {
 	case EventBootUp, EventStateChange, EventEMCY:
@@ -145,6 +145,29 @@ func lossy(k EventKind) bool {
 	default: // results of the master's processes and timeouts
 	}
 	return false
+}
+
+// supervisionKey names the supervision of one node whose events are
+// coalesced: its heartbeat (lost, resumed), its guarding (lost, resumed),
+// or the manager's error reaction to it.
+type supervisionKey struct {
+	node   canopen.NodeID
+	family uint8
+}
+
+// supervision returns the key of an event that reports a node's
+// supervision; ok is false for other events.
+func supervision(ev Event) (k supervisionKey, ok bool) {
+	switch ev.Kind {
+	case EventHeartbeatLost, EventHeartbeatResumed:
+		return supervisionKey{ev.Node, 1}, true
+	case EventGuardingLost, EventGuardingResumed:
+		return supervisionKey{ev.Node, 2}, true
+	case EventNodeError:
+		return supervisionKey{ev.Node, 3}, true
+	default: // the results of the master's processes
+	}
+	return supervisionKey{}, false
 }
 
 // queued is an event with its place in the order of all events.
@@ -157,8 +180,12 @@ type queued struct {
 // goroutine, so that services never wait for the handler and the handler
 // may call the master (SDO transfers, NMT). Bus-driven events ([lossy])
 // wait in a queue of at most max, which drops its oldest when full; the
-// others wait in a queue of their own, never dropped. The two are merged
-// back into the order the events occurred in.
+// others wait in a queue of their own, also of at most max. In that
+// queue a node's supervision events are coalesced: a new one replaces the
+// one of the same node and kind still waiting (heartbeat, guarding, node
+// error), so the handler gets the latest; the replaced one counts as
+// dropped. The two queues are merged back into the order the events
+// occurred in.
 type dispatcher struct {
 	h       func(Event)
 	log     *slog.Logger
@@ -166,8 +193,9 @@ type dispatcher struct {
 	max     int
 	mu      sync.Mutex
 	cond    *sync.Cond
-	q       []queued // not lossy
-	lq      []queued // lossy, at most max
+	q       []queued                  // not lossy, at most max
+	lq      []queued                  // lossy, at most max
+	waiting map[supervisionKey]uint64 // the seq of the supervision event of a key in q
 	seq     uint64
 	dropped uint64
 	stop    bool
@@ -178,7 +206,7 @@ func newDispatcher(h func(Event), maxLossy int, log *slog.Logger) *dispatcher {
 	if maxLossy <= 0 {
 		maxLossy = DefaultEventQueue
 	}
-	d := &dispatcher{h: h, log: log, max: maxLossy, done: make(chan struct{})}
+	d := &dispatcher{h: h, log: log, max: maxLossy, waiting: map[supervisionKey]uint64{}, done: make(chan struct{})}
 	d.cond = sync.NewCond(&d.mu)
 	return d
 }
@@ -210,6 +238,7 @@ func (d *dispatcher) nextLocked() (ev Event, ok bool) {
 		return Event{}, false
 	case len(d.lq) == 0 || len(d.q) > 0 && d.q[0].seq < d.lq[0].seq:
 		ev = d.q[0].ev
+		d.forgetLocked(d.q[0])
 		d.q[0] = queued{}
 		d.q = d.q[1:]
 	default:
@@ -236,22 +265,56 @@ func (d *dispatcher) push(ev Event) {
 			}
 			d.lq = append(d.lq, e)
 		} else {
-			d.q = append(d.q, e)
+			d.queueLocked(e)
 		}
 	}
 	d.mu.Unlock()
 	d.cond.Signal()
 }
 
-// droppedEvents returns the number of events dropped from a full queue.
+// queueLocked queues an event that is not lossy: it replaces the
+// supervision event of the same key still waiting, and when the queue is
+// full the oldest is dropped. Either counts as dropped.
+func (d *dispatcher) queueLocked(e queued) {
+	k, sup := supervision(e.ev)
+	if sup {
+		if seq, ok := d.waiting[k]; ok {
+			for i := range d.q {
+				if d.q[i].seq == seq {
+					d.q = append(d.q[:i], d.q[i+1:]...)
+					d.dropped++
+					break
+				}
+			}
+		}
+		d.waiting[k] = e.seq
+	}
+	if len(d.q) >= d.max {
+		d.forgetLocked(d.q[0])
+		d.q[0] = queued{}
+		d.q = d.q[1:]
+		d.dropped++
+	}
+	d.q = append(d.q, e)
+}
+
+// forgetLocked ends the waiting of e, leaving q.
+func (d *dispatcher) forgetLocked(e queued) {
+	if k, ok := supervision(e.ev); ok && d.waiting[k] == e.seq {
+		delete(d.waiting, k)
+	}
+}
+
+// droppedEvents returns the number of events dropped from a full queue or
+// replaced by a later supervision event of the same node.
 func (d *dispatcher) droppedEvents() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.dropped
 }
 
-// close delivers the queued events and stops; every call waits for
-// that. Called on the dispatcher's goroutine (the event handler closing
+// close delivers the queued events, at most max of each queue, and
+// stops; every call waits for that. Called on the dispatcher's goroutine (the event handler closing
 // the master) it does not wait: the queued events are delivered when the
 // handler has returned.
 func (d *dispatcher) close() {

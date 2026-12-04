@@ -126,7 +126,7 @@ func TestUnsetPathAllocations(t *testing.T) {
 	tp := newTPDO(t, a, d, 1)
 	data := []byte{1, 2, 0}
 	apply := testing.AllocsPerRun(200, func() { rp.apply(m, data) })
-	read := testing.AllocsPerRun(200, func() { _, _ = tp.read(m) })
+	read := testing.AllocsPerRun(200, func() { _, _, _ = tp.read(m) })
 	t.Logf("allocations: RPDO apply %.0f, TPDO read %.0f", apply, read)
 	if apply > allocsApply {
 		t.Errorf("RPDO apply: %.0f allocations, budget %d", apply, allocsApply)

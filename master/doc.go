@@ -26,11 +26,12 @@
 // NMT) without stalling the network services. It may call
 // [Master.Close], which then does not wait for that goroutine; a handler
 // that does not return normally is logged with its stack, and the next
-// event is delivered. The bus-driven events (EventBootUp, EventStateChange,
-// EventEMCY) are bounded ([WithEventQueue]): when the handler does not
-// keep up the oldest of them is dropped and counted in
-// [Stats].EventsDropped. The results of the master's own processes and
-// the supervision events are never dropped.
+// event is delivered. The queues are bounded ([WithEventQueue]): when the
+// handler does not keep up the oldest bus-driven event (EventBootUp,
+// EventStateChange, EventEMCY) is dropped, a node's supervision event
+// replaces the one of the same node and kind still waiting, and the
+// results of the master's own processes are dropped only when their own
+// queue is full; each is counted in [Stats].EventsDropped.
 //
 // # SDO
 //

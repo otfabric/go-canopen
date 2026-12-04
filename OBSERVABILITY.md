@@ -97,7 +97,11 @@ driven by bus frames (boot-up, state-change, emcy) wait in a bounded
 queue (`master.WithEventQueue`, default `master.DefaultEventQueue` =
 4096); when it is full the oldest of them is dropped and counted in
 `Stats().EventsDropped`. The results of the master's own processes and
-supervision events (loss, resumption) are never dropped.
+the supervision events (heartbeat and guarding loss and resumption, node
+error) wait in a second queue of the same size: a node's supervision
+event replaces the one of the same node and kind still waiting (the
+handler gets the latest), and when that queue is full its oldest event
+is dropped; both count in `Stats().EventsDropped`.
 
 ## Security-relevant facts
 

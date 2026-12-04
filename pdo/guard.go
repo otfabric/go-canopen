@@ -4,7 +4,7 @@ package pdo
 
 import (
 	"log/slog"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-canopen"
@@ -19,10 +19,16 @@ import (
 // call (callback.Guard), on a goroutine of its own, so that one that
 // calls runtime.Goexit does not end the PDO's goroutine. Each object's
 // access stops a panic of its own (callback.Inline), so that the others
-// are still accessed. The access
-// is kept in the PDO and serialised by mu, so that it allocates nothing.
+// are still accessed. The access is kept in the PDO, so that it
+// allocates nothing.
+//
+// The access is a reservation, not a lock: one access of the PDO at a
+// time, and a caller that finds it held does not wait but fails at once
+// (reserve reports false), whoever holds it. A hook that accesses its own
+// PDO (TPDO.Transmit from a read hook) therefore fails with ErrBusy
+// instead of waiting for itself, and no other caller waits for a hook.
 type access struct {
-	mu   sync.Mutex
+	held atomic.Bool // reserved
 	g    callback.Guard
 	log  *slog.Logger
 	d    dict
@@ -32,6 +38,13 @@ type access struct {
 	i    int      // the object being accessed
 	read bool
 }
+
+// reserve takes the reservation; it reports false, at once, when another
+// access holds it.
+func (a *access) reserve() bool { return a.held.CompareAndSwap(false, true) }
+
+// release ends the reservation.
+func (a *access) release() { a.held.Store(false) }
 
 // errGeneral is the error of an access that did not return normally,
 // converted once so that a call allocates nothing.

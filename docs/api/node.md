@@ -20,7 +20,7 @@ Package node is a complete CANopen device (CiA 301) built from an object diction
   - SDO server on 0x1200 (or the default COB-IDs).
   - Heartbeat producer (0x1017) and consumer (0x1016); node guarding responder with life guarding (0x100C, 0x100D).
   - EMCY producer (0x1014, 0x1015, error register 0x1001, error history 0x1003), available to the application as [Node.EMCY](#func-node-emcy).
-  - SYNC consumer (0x1005), which drives the synchronous PDOs, and SYNC producer (with 0x1006 and 0x1019), which runs while 0x1005 bit 30 is set and a period (0x1006) is configured; the node's own SYNC drives its PDOs too.
+  - SYNC consumer (0x1005), which drives the synchronous PDOs, and SYNC producer (with 0x1006 and 0x1019), which runs while 0x1005 bit 30 is set and a period (0x1006) is configured; the node's own SYNC drives its PDOs too. The producer only sends: the PDOs process the node's own SYNC on a goroutine of their own, within the synchronous window (0x1007) measured from the SYNC's transmission, so a dictionary hook or PDO handler that blocks does not delay the network's SYNC. SYNCs sent while the PDOs still process an earlier one are coalesced: the latest waits, the ones it replaced are counted in [Stats.OwnSYNCCoalesced](#func-stats-ownsynccoalesced). A received SYNC is still processed on the SYNC consumer's goroutine.
   - TIME consumer and producer (0x1012 bits 31 and 30).
   - Every RPDO and TPDO whose communication and mapping objects exist, with the reconfiguration rules of CiA 301 installed (pdo.Protect).
 
@@ -142,6 +142,15 @@ type Node struct {
 
 	// serialises parameter saves and restores
 	// removes the dictionary hooks the node registered
+
+	// The PDOs' processing of the node's own SYNC runs on a goroutine of
+	// its own (ownSyncs), not on the SYNC producer's: the producer only
+	// sends and signals. One SYNC waits at most (syncPend); a newer one
+	// replaces it and the replaced one is counted (syncCoalesced).
+
+	// one slot
+
+	// 0x1007 in µs, kept by a watcher, so that ownSync reads it without allocating
 
 }
 ```
@@ -524,6 +533,11 @@ type Stats struct {
 	// Suppressed counts EMCY, SYNC and TIME messages not sent because
 	// the node was not pre-operational or operational.
 	Suppressed uint64 `json:"suppressed"`
+	// OwnSYNCCoalesced counts SYNCs the node produced whose PDO
+	// processing did not run because the PDOs were still processing an
+	// earlier SYNC and a later one replaced it: only the latest waiting
+	// SYNC is processed. The SYNCs themselves were sent on time.
+	OwnSYNCCoalesced uint64 `json:"ownSyncCoalesced"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
 	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)

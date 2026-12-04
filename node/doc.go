@@ -26,7 +26,14 @@
 //   - SYNC consumer (0x1005), which drives the synchronous PDOs, and SYNC
 //     producer (with 0x1006 and 0x1019), which runs while 0x1005 bit 30 is
 //     set and a period (0x1006) is configured; the node's own SYNC drives
-//     its PDOs too.
+//     its PDOs too. The producer only sends: the PDOs process the node's
+//     own SYNC on a goroutine of their own, within the synchronous window
+//     (0x1007) measured from the SYNC's transmission, so a dictionary hook
+//     or PDO handler that blocks does not delay the network's SYNC. SYNCs
+//     sent while the PDOs still process an earlier one are coalesced: the
+//     latest waits, the ones it replaced are counted in
+//     [Stats.OwnSYNCCoalesced]. A received SYNC is still processed on the
+//     SYNC consumer's goroutine.
 //   - TIME consumer and producer (0x1012 bits 31 and 30).
 //   - Every RPDO and TPDO whose communication and mapping objects exist,
 //     with the reconfiguration rules of CiA 301 installed (pdo.Protect).

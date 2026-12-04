@@ -27,6 +27,12 @@ type TPDOStats struct {
 	// WindowMissed counts synchronous transmissions discarded because the
 	// synchronous window (0x1007) closed before they were sent.
 	WindowMissed uint64 `json:"windowMissed"`
+	// Busy counts event-driven and remote-request transmissions not made
+	// because another access of the PDO's mapped objects (a SYNC, a
+	// Transmit, a remote request) was in progress; that access sends the
+	// PDO. A SYNC that finds it in progress counts in WindowMissed, and
+	// Transmit fails with canopen.ErrBusy.
+	Busy uint64 `json:"busy"`
 }
 
 // TPDO is a transmit PDO of a device: it reads its parameters from the
@@ -78,10 +84,10 @@ type TPDO struct {
 	lastData  []byte
 	evDue     time.Time // event timer deadline
 	acc       access    // the reads of a transmission
-	errs      []error   // their errors (under acc.mu)
+	errs      []error   // their errors (while acc is reserved)
 
 	st struct {
-		sent, sendErrors, readErrors, unchanged, syncs, rtrs, eventTimers, windowMissed atomic.Uint64
+		sent, sendErrors, readErrors, unchanged, syncs, rtrs, eventTimers, windowMissed, busy atomic.Uint64
 	}
 }
 
@@ -128,7 +134,7 @@ func (t *TPDO) Stats() TPDOStats {
 	return TPDOStats{
 		Sent: t.st.sent.Load(), SendErrors: t.st.sendErrors.Load(), ReadErrors: t.st.readErrors.Load(),
 		Unchanged: t.st.unchanged.Load(), Syncs: t.st.syncs.Load(), RTRs: t.st.rtrs.Load(),
-		EventTimers: t.st.eventTimers.Load(), WindowMissed: t.st.windowMissed.Load(),
+		EventTimers: t.st.eventTimers.Load(), WindowMissed: t.st.windowMissed.Load(), Busy: t.st.busy.Load(),
 	}
 }
 
@@ -222,7 +228,13 @@ func (t *TPDO) OnSyncWindow(counter uint8, windowEnd time.Time) {
 	if !send && !sample {
 		return
 	}
-	data, err := t.read(cfg.Mapping)
+	data, busy, err := t.read(cfg.Mapping)
+	if busy {
+		// Another access of the mapped objects is in progress: this SYNC's
+		// sample is discarded, as one that misses its window.
+		t.st.windowMissed.Add(1)
+		return
+	}
 	if err != nil {
 		return
 	}
@@ -262,8 +274,12 @@ func (t *TPDO) transmitInWindow(c canopen.COBID, data []byte, end time.Time) {
 
 // Transmit reads the mapped objects and sends the TPDO now, whatever its
 // transmission type and inhibit time. It fails with [ErrDisabled] or
-// [ErrInactive] when the TPDO cannot be sent, and with
-// [canopen.ErrClosed] after Close.
+// [ErrInactive] when the TPDO cannot be sent, with [canopen.ErrClosed]
+// after Close, and with [canopen.ErrBusy], at once and sending nothing,
+// while another access of the mapped objects is in progress: a SYNC's
+// sample, a remote request, an event, another Transmit, or the read hook
+// that called it (hooks may call the service, but a read hook's Transmit
+// of its own PDO always fails this way).
 func (t *TPDO) Transmit(ctx context.Context) error {
 	t.mu.Lock()
 	cfg, enabled, act, closed := t.cfg, t.enabled, t.active, t.closed
@@ -276,7 +292,10 @@ func (t *TPDO) Transmit(ctx context.Context) error {
 	case !act:
 		return ErrInactive
 	}
-	data, err := t.read(cfg.Mapping)
+	data, busy, err := t.read(cfg.Mapping)
+	if busy {
+		return fmt.Errorf("pdo: TPDO%d: mapped objects in use: %w", t.n, canopen.ErrBusy)
+	}
 	if err != nil {
 		return err
 	}
@@ -287,13 +306,35 @@ func (t *TPDO) Transmit(ctx context.Context) error {
 	return t.transmit(ctx, cfg.COBID, data)
 }
 
-// read reads and packs the mapped objects.
-func (t *TPDO) read(m Mapping) ([]byte, error) {
-	vals := make([][]byte, len(m))
-	// The reads run the dictionary's read hooks, which are the
-	// application's code.
+// read reads and packs the mapped objects. It reports busy, reading
+// nothing, when another access of them holds the reservation.
+func (t *TPDO) read(m Mapping) (data []byte, busy bool, err error) {
 	a := &t.acc
-	a.mu.Lock()
+	if !a.reserve() {
+		return nil, true, nil
+	}
+	vals := make([][]byte, len(m))
+	bad, err := t.readReserved(m, vals)
+	if bad >= 0 {
+		t.st.readErrors.Add(1)
+		t.log.Warn("read mapped object", "object", m[bad], "err", err)
+		return nil, false, fmt.Errorf("pdo: TPDO%d: read %s: %w", t.n, m[bad], err)
+	}
+	data, err = pack(m, vals, t.opt.maxBits())
+	if err != nil {
+		t.st.readErrors.Add(1)
+		return nil, false, err
+	}
+	return data, false, nil
+}
+
+// readReserved runs the reads with the reservation held and releases it;
+// it returns the first object that failed (-1: none) and its error. The
+// reads run the dictionary's read hooks, which are the application's
+// code.
+func (t *TPDO) readReserved(m Mapping, vals [][]byte) (bad int, err error) {
+	a := &t.acc
+	defer a.release()
 	if cap(t.errs) < len(m) {
 		t.errs = make([]error, len(m))
 	}
@@ -301,25 +342,12 @@ func (t *TPDO) read(m Mapping) ([]byte, error) {
 	clear(errs)
 	a.log, a.d = t.log, t.d
 	a.run(m, vals, errs, true)
-	bad, err := -1, error(nil)
 	for i, e := range errs {
 		if e != nil {
-			bad, err = i, e
-			break
+			return i, e
 		}
 	}
-	a.mu.Unlock()
-	if bad >= 0 {
-		t.st.readErrors.Add(1)
-		t.log.Warn("read mapped object", "object", m[bad], "err", err)
-		return nil, fmt.Errorf("pdo: TPDO%d: read %s: %w", t.n, m[bad], err)
-	}
-	data, err := pack(m, vals, t.opt.maxBits())
-	if err != nil {
-		t.st.readErrors.Add(1)
-		return nil, err
-	}
-	return data, nil
+	return -1, nil
 }
 
 // transmit sends data and restarts the inhibit and event timers.
@@ -415,8 +443,12 @@ func (t *TPDO) step() time.Time {
 		last := t.lastData
 		t.evForce, t.evChange = false, false
 		t.mu.Unlock()
-		data, err := t.read(cfg.Mapping)
-		if err == nil {
+		data, busy, err := t.read(cfg.Mapping)
+		if busy {
+			// The access in progress sends the PDO with current values.
+			t.st.busy.Add(1)
+			err = canopen.ErrBusy
+		} else if err == nil {
 			if !force && last != nil && bytes.Equal(data, last) {
 				t.st.unchanged.Add(1)
 			} else {
@@ -469,8 +501,12 @@ func (t *TPDO) onRTR(f *canbus.Frame) {
 		return
 	}
 	if data == nil {
+		var busy bool
 		var err error
-		if data, err = t.read(cfg.Mapping); err != nil {
+		if data, busy, err = t.read(cfg.Mapping); busy {
+			t.st.busy.Add(1)
+			return
+		} else if err != nil {
 			return
 		}
 	}

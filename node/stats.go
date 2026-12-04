@@ -25,6 +25,11 @@ type Stats struct {
 	// Suppressed counts EMCY, SYNC and TIME messages not sent because
 	// the node was not pre-operational or operational.
 	Suppressed uint64 `json:"suppressed"`
+	// OwnSYNCCoalesced counts SYNCs the node produced whose PDO
+	// processing did not run because the PDOs were still processing an
+	// earlier SYNC and a later one replaced it: only the latest waiting
+	// SYNC is processed. The SYNCs themselves were sent on time.
+	OwnSYNCCoalesced uint64 `json:"ownSyncCoalesced"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
 	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)
@@ -54,7 +59,7 @@ type Stats struct {
 func (n *Node) Stats() Stats {
 	s := Stats{
 		NodeID: n.slave.NodeID(), State: n.slave.State(),
-		Resets: n.resets.Load(), Suppressed: n.suppressed.Load(),
+		Resets: n.resets.Load(), Suppressed: n.suppressed.Load(), OwnSYNCCoalesced: n.syncCoalesced.Load(),
 		NMT: n.slave.Stats(), EMCY: n.emcy.Stats(),
 		TPDO: make(map[int]pdo.TPDOStats, len(n.tpdos)),
 		RPDO: make(map[int]pdo.RPDOStats, len(n.rpdos)),

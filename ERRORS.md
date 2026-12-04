@@ -12,7 +12,7 @@ structure with `errors.As`.
 | `ErrClosed` | canopen | Operation on a closed service, client, node or master (also `Start`); ends what was in progress at Close: pending waits, SDO and USDO transfers, a TPDO `Transmit`, an MPDO waiting for its inhibit time, an NMT reset, and the master's `BootNetwork`, `BootSlave` and `Scan`, whose error also matches `context.Canceled` |
 | `ErrDataType` | canopen | A value that does not fit its data type (encoding, local `Set` with a wrong length) |
 | `ErrProtocol` | canopen | A message that violates the protocol: an unexpected SDO command specifier or toggle bit from the server, a malformed EMCY or TIME frame |
-| `ErrBusy` | canopen | `Start` on a running service; the EMCY inhibit queue (256 messages) full |
+| `ErrBusy` | canopen | `Start` on a running service; the EMCY inhibit queue (256 messages) full; `pdo.TPDO.Transmit` while another access of the PDO's mapped objects is in progress (a SYNC's sample, a remote request, an event, another `Transmit`, or the read hook that called it) |
 | `ErrDecisionFailed` | canopen | A decision point (`sdo`, `usdo`, `nmt`, `lss` `WithAuthorizer`) panicked or called `runtime.Goexit`: the operation is refused (SDO abort 0x08000000, USDO 0x10, NMT command discarded, LSS the default error code) and the service goes on. Carried by the `Err` of the decision's event. Since v0.7.0 |
 | `ErrLateDecision` | canopen | A decision point allowed after its context ended (the server's timeout, the service's `Close`); also matches the context's error. The operation is refused (SDO abort 0x05040000, USDO 0x12, NMT command discarded, LSS the default error code). Since v0.7.0 |
 | `ErrSyntax`, `*SyntaxError` | eds | A line `Parse` cannot read (line number and reason) |
