@@ -775,7 +775,7 @@ func (x *xfer) blockUpload(pst uint8) ([]byte, error) {
 	if err := x.send(frame{ccsBlockUpload<<5 | blkStart}); err != nil {
 		return nil, err
 	}
-	r := receiver{x: x, blk: blk, last: frame{ccsBlockUpload<<5 | blkStart}}
+	r := receiver{x: x, blk: blk, last: frame{ccsBlockUpload<<5 | blkStart}, unchecked: !sized && !useCRC}
 	for {
 		f, err := r.next()
 		if err != nil {
@@ -793,6 +793,7 @@ func (x *xfer) blockUpload(pst uint8) ([]byte, error) {
 		s, last := f[0]&0x7F, f[0]&0x80 != 0
 		if s != r.seq+1 {
 			x.c.st.ignored.Add(1)
+			r.heard = r.heard || f != r.lastSeg
 			continue
 		}
 		need := int64(len(buf) + segData)
@@ -803,7 +804,7 @@ func (x *xfer) blockUpload(pst uint8) ([]byte, error) {
 			return nil, protoErr(code)
 		}
 		buf = append(buf, f[1:]...)
-		r.seq = s
+		r.seq, r.lastSeg = s, f
 		r.progress()
 		if last || s == blk {
 			if err := r.ack(); err != nil {
@@ -814,6 +815,7 @@ func (x *xfer) blockUpload(pst uint8) ([]byte, error) {
 			}
 		}
 	}
+	r.unchecked = false // no block follows: repeating the acknowledgement skips none
 	// Wait for the end; repeated or late segments are ignored.
 	for {
 		f, err := r.next()
@@ -865,6 +867,17 @@ type receiver struct {
 	last  frame // last message sent
 	seq   uint8 // segments received in sequence in this block
 	quiet int   // repetitions since the last progress
+	// heard reports a segment out of sequence since the last
+	// acknowledgement: the server is sending a block, so it has that
+	// acknowledgement. A repetition of the last segment taken (a frame
+	// received twice) is no such evidence.
+	heard   bool
+	lastSeg frame // the last segment taken
+	// unchecked reports a transfer without an indicated size or the CRC
+	// whose last block is still to come: a block skipped by an
+	// acknowledgement that the server takes for a later one would go
+	// unnoticed.
+	unchecked bool
 }
 
 func (r *receiver) progress() {
@@ -876,7 +889,7 @@ func (r *receiver) progress() {
 // starts.
 func (r *receiver) ack() error {
 	r.last = ackFrame(r.seq, r.blk)
-	r.seq = 0
+	r.seq, r.heard = 0, false
 	return r.x.send(r.last)
 }
 
@@ -893,11 +906,21 @@ func (r *receiver) next() (frame, error) {
 		if r.quiet > 4 || !time.Now().Before(x.deadline) {
 			return f, errNoResponse
 		}
-		x.c.st.reacks.Add(1)
-		if r.seq > 0 {
+		switch {
+		case r.seq > 0 || r.heard:
+			// The segments received in sequence; none when the block's
+			// first segment was lost but later ones arrived.
 			r.last = ackFrame(r.seq, r.blk)
-			r.seq = 0
+			r.seq, r.heard = 0, false
+		case r.unchecked && r.last[0]&blkMask == ccsBlockUpload<<5|blkAck && r.last[1] > 0:
+			// Nothing of the block arrived: the acknowledgement was
+			// lost, or the whole block was. Repeating the
+			// acknowledgement in the second case skips that block, and
+			// without a size or CRC nothing would notice: wait for the
+			// timeout instead.
+			continue
 		}
+		x.c.st.reacks.Add(1)
 		if err := x.l.send(x.ctx, r.last); err != nil {
 			return f, fmt.Errorf("sdo: send: %w", err)
 		}

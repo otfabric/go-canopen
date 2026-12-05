@@ -76,10 +76,19 @@
 //   - Block segments out of sequence (lost, repeated, reordered) are
 //     ignored; the receiver acknowledges the last segment received in
 //     sequence when the block ends, or after a quarter of the timeout
-//     without traffic, and the sender resumes after it. When nothing of a
-//     block arrived, the receiver repeats its previous message (the
-//     acknowledgement or initiate response that was probably lost). While
-//     waiting for the end of a block transfer, late segments and repeated
+//     without traffic, and the sender resumes after it. When the block's
+//     first segment was lost but later ones arrived, that is none
+//     (ackseq 0): the sender has the previous acknowledgement, and sends
+//     the block again from its first segment. When nothing of a block
+//     arrived, the receiver repeats its previous message (the
+//     acknowledgement or initiate response that was probably lost); a
+//     second copy of the last segment taken counts as nothing. The
+//     receiver cannot tell a lost acknowledgement from a block lost
+//     whole, and repeating the acknowledgement after a lost block skips
+//     it: the indicated size or the CRC turns that into an abort. A
+//     transfer with neither does not repeat an acknowledgement that
+//     moved the sender on, and ends in a timeout instead. While waiting
+//     for the end of a block transfer, late segments and repeated
 //     acknowledgements are ignored.
 //   - Received SDO frames shorter than 8 bytes are zero-padded; frames are
 //     always sent with 8 bytes.
@@ -99,6 +108,10 @@
 // another valid one that the server executes (the client then reports a
 // protocol error, but the server may have acted), and a corrupted
 // initiate can disable the CRC or the block protocol for that transfer.
+// A block transfer without an indicated size and without the CRC has
+// only its sequence numbers: there, a lost acknowledgement together
+// with a segment of the previous block that the bus repeats out of
+// order can repeat a block undetected.
 //
 // # Timeouts and retries
 //

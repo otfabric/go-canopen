@@ -5,6 +5,76 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.10.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.10.0
+
+### Summary
+
+Reliability fix: abort or resume a block transfer correctly when frames
+are lost. When the first segment of an SDO block (after the first block)
+was lost, the receiver repeated its previous acknowledgement, which the
+sender took for an acknowledgement of the block it had just sent, and
+skipped that block. Between go-canopen peers, which always indicate the
+size and offer the CRC, the transfer aborted instead of recovering;
+with a peer that indicates no size and uses no CRC (CiA 301 allows
+both), it completed with the block missing. The receiver now asks for
+the block again. Segmented SDO and every USDO transfer type were checked
+the same way and detect each lost frame (toggle bit, counter, size). No
+exported identifier changes (gorelease against v0.10.0).
+
+Reference: CiA 301 itself is not held (LIMITATIONS.md), so no clause or
+page of it is cited. go-canopen's acknowledgement of a block names the
+last segment received in sequence (ackseq), so 0 when the first one was
+not, and the sender sends the rest in the next block starting again at
+segment 1. That resumption is the one CiA's experts agreed on (CiA, CAN
+Newsletter 4/2025, "SDO block transfer clarification", p. 19). The fix
+sends ackseq 0 when segments of the block arrived but not its first.
+When nothing of a block arrived, the receiver has no segment to
+acknowledge; go-canopen repeats its previous message after a quarter of
+the timeout (as before), except, in a transfer without size and CRC, an
+acknowledgement that moved the sender on: see "Breaking".
+
+### Breaking
+
+No exported identifier is removed or changed (gorelease against v0.10.0:
+no changes). The behaviour changes only in SDO block transfers with
+neither an indicated size nor the CRC: with a peer that indicates no
+size, when the CRC is off on either side (`WithCRC(false)`, or a peer
+without CRC support):
+
+- A lost acknowledgement now ends the transfer in a timeout
+  (`canopen.ErrTimeout` or abort 0x05040000) instead of recovering. A
+  receiver that got nothing of the next block cannot tell a lost
+  acknowledgement from a block lost whole; repeating the acknowledgement
+  after a lost block skipped that block, and nothing detected it.
+- A lost block can no longer be skipped silently.
+
+Migration: indicate the size or enable the CRC. go-canopen's client
+always indicates the size of a download and its server the size of an
+upload, and both offer the CRC by default (`WithCRC`); keep it on. A
+transfer that times out can be repeated (`WithRetries`).
+
+### Fixed
+
+- SDO block download and upload: a block whose first segment was lost
+  is sent again from its first segment, instead of being skipped (an
+  abort with the size or the CRC; with neither, a transfer that
+  completed without the block). A second copy of the last segment taken
+  (a frame the bus delivers twice) no longer counts as a segment of the
+  next block.
+
+### Tests
+
+- `sdo` `TestTransferFrameLoss` and `usdo` `TestTransferFrameLoss`: chosen
+  frames of segmented, block, bulk and USDO upload transfers are lost or
+  received twice on a virtual bus, in a synctest bubble. Each transfer
+  either recovers with the right data or fails with an abort or a
+  timeout; against v0.10.0, four SDO cases completed with wrong data.
+
+---
+
 ## v0.10.0
 
 **Date:** 2026-12-05
