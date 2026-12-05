@@ -551,6 +551,8 @@ type Server struct {
 	// Fence: requests received earlier (Unix ns) are ignored
 	// WithResetFence: a reset of the node was received
 
+	// the server's context, until it listens (WithFenced: at Fence)
+
 	// identifier of the server goroutine
 
 }
@@ -602,6 +604,8 @@ func (s *Server) Fence()
 
 Fence makes the server ignore the requests the transport received before now (by the frames' receive timestamps; frames without one are handled). Package node fences its SDO server just before the boot-up message: a request that arrived while the node was Initialising is not answered, one sent in reaction to the boot-up message is.
 
+A server started fenced ([WithFenced](#func-withfenced)) subscribes here; a failed subscription (the bus is closed) is logged, and the server answers nothing.
+
 #### func (Server) SetEnabled
 
 ```go
@@ -617,6 +621,8 @@ func (s *Server) Start() error
 ```
 
 Start resolves the COB-IDs (the option, object 0x1200 sub-indices 1 and 2, or 0x600/0x580 + the dictionary's node-ID), subscribes to requests and starts serving. Once it returns no request is missed. The COB-IDs are read once: restart the server after changing them.
+
+A server started fenced ([WithFenced](#func-withfenced)) answers nothing until [Server.Fence](#func-server-fence) and subscribes only then: with [WithResetFence](#func-withresetfence) it observes no NMT command received before the fence (see there).
 
 #### func (Server) Stats
 
@@ -662,7 +668,7 @@ WithEvents makes the server report its \[Event]s to h, synchronously on the serv
 func WithFenced() ServerOption
 ```
 
-WithFenced starts the server fenced: it ignores every request until [Server.Fence](#func-server-fence), and then the requests received before the Fence. Package node starts its SDO server so at Start and at every reset and fences it just before the boot-up message: the node is Initialising until then, and a request received meanwhile is not answered, however late the server gets to it.
+WithFenced starts the server fenced: it ignores every request until [Server.Fence](#func-server-fence), and then the requests received before the Fence. It subscribes to the requests (and with [WithResetFence](#func-withresetfence) to the NMT commands) only at the Fence, so it observes no command received before it either. Package node starts its SDO server so at Start and at every reset and fences it just before the boot-up message: the node is Initialising until then, and a request received meanwhile is not answered, however late the server gets to it.
 
 #### func WithResetFence
 
@@ -671,6 +677,8 @@ func WithResetFence(node canopen.NodeID) ServerOption
 ```
 
 WithResetFence makes the server of node node also receive the NMT commands (COB-ID 0) and disable itself at a reset node or reset communication addressed to node or to all nodes. The command and the requests reach the server in the order they arrived, so a request received after the command is never answered by this server: the node is resetting (Initialising) and answers again with the server it starts after the reset (CiA 301). The server stays disabled until it is closed; [Server.SetEnabled](#func-server-setenabled) does not enable it again. Package node uses it for its SDO server, which it replaces at every reset, together with [Server.Fence](#func-server-fence) at the boot-up message.
+
+The server must observe only NMT commands the node's NMT slave executes too: a reset the server observes and the slave misses disables the server, and no reset follows to replace it. Package node starts the server fenced ([WithFenced](#func-withfenced)) and fences it once its NMT slave receives the commands, so the server subscribes after the slave.
 
 A stop command for node (or all nodes) disables the server the same way, in the order the frames arrived, until [Server.SetEnabled](#func-server-setenabled)(true): a request received after it is not answered, however late the state change that disables the server comes (CiA 301: no SDO in Stopped). A stop received before the last SetEnabled(true) does not disable the server, nor does one without a receive timestamp or with the time of that call (on a clock that ticks coarsely), which cannot be ordered against it: the state change then disables the server. The application that refuses a stop enables the server again.
 
