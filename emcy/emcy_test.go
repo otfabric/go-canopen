@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-canbus"
@@ -195,51 +196,54 @@ func TestProducerConsumer(t *testing.T) {
 }
 
 func TestProducerInhibit(t *testing.T) {
-	a, b := testbus.Pair(t)
-	sub := subscribe(t, b)
-	p, _ := NewProducer(a, 1, WithInhibit(30*time.Millisecond), WithCOBID(canopen.NewCOBID(0x123)))
-	if err := p.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-	ctx := context.Background()
-	for i := uint16(1); i <= 3; i++ {
-		if err := p.Raise(ctx, 0x1000+i, 0, [5]byte{}); err != nil {
+	// Fake time: the measured intervals do not depend on the load.
+	synctest.Test(t, func(t *testing.T) {
+		a, b := testbus.Pair(t)
+		sub := subscribe(t, b)
+		p, _ := NewProducer(a, 1, WithInhibit(30*time.Millisecond), WithCOBID(canopen.NewCOBID(0x123)))
+		if err := p.Start(); err != nil {
 			t.Fatal(err)
 		}
-	}
-	var times []time.Time
-	for i := uint16(1); i <= 3; i++ {
-		f := recv(t, sub, nil)
-		if f.ID != 0x123 || uint16(f.Data[0])|uint16(f.Data[1])<<8 != 0x1000+i {
-			t.Fatalf("frame %d: %v", i, f)
+		defer func() { _ = p.Close() }()
+		ctx := context.Background()
+		for i := uint16(1); i <= 3; i++ {
+			if err := p.Raise(ctx, 0x1000+i, 0, [5]byte{}); err != nil {
+				t.Fatal(err)
+			}
 		}
-		times = append(times, time.Now())
-	}
-	for i := 1; i < len(times); i++ {
-		if d := times[i].Sub(times[i-1]); d < 25*time.Millisecond {
-			t.Errorf("messages %v apart", d)
+		var times []time.Time
+		for i := uint16(1); i <= 3; i++ {
+			f := recv(t, sub, nil)
+			if f.ID != 0x123 || uint16(f.Data[0])|uint16(f.Data[1])<<8 != 0x1000+i {
+				t.Fatalf("frame %d: %v", i, f)
+			}
+			times = append(times, time.Now())
 		}
-	}
-	// Sent is counted after the frame is on the bus.
-	eventually(t, time.Second, func() bool { st := p.Stats(); return st.Queued == 2 && st.Sent == 3 })
-	// The queue is bounded.
-	p.SetInhibit(time.Hour)
-	_ = p.Send(ctx, Message{Code: 1})
-	var err error
-	for i := 0; i <= maxQueue && err == nil; i++ {
-		err = p.Send(ctx, Message{Code: 2})
-	}
-	if !errors.Is(err, canopen.ErrBusy) {
-		t.Errorf("full queue: %v", err)
-	}
-	_ = p.Close()
-	if st := p.Stats(); st.Dropped < maxQueue {
-		t.Errorf("stats %+v", st)
-	}
-	if err := p.Start(); !errors.Is(err, canopen.ErrClosed) {
-		t.Error(err)
-	}
+		for i := 1; i < len(times); i++ {
+			if d := times[i].Sub(times[i-1]); d < 30*time.Millisecond {
+				t.Errorf("messages %v apart", d)
+			}
+		}
+		// Sent is counted after the frame is on the bus.
+		eventually(t, time.Second, func() bool { st := p.Stats(); return st.Queued == 2 && st.Sent == 3 })
+		// The queue is bounded.
+		p.SetInhibit(time.Hour)
+		_ = p.Send(ctx, Message{Code: 1})
+		var err error
+		for i := 0; i <= maxQueue && err == nil; i++ {
+			err = p.Send(ctx, Message{Code: 2})
+		}
+		if !errors.Is(err, canopen.ErrBusy) {
+			t.Errorf("full queue: %v", err)
+		}
+		_ = p.Close()
+		if st := p.Stats(); st.Dropped < maxQueue {
+			t.Errorf("stats %+v", st)
+		}
+		if err := p.Start(); !errors.Is(err, canopen.ErrClosed) {
+			t.Error(err)
+		}
+	})
 }
 
 func TestProducerDictionary(t *testing.T) {

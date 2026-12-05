@@ -35,7 +35,7 @@ func TestRunsApp(t *testing.T) {
 	rm := []func(){d.OnRead(0x2000, 0, l.read), d.OnWrite(0x2000, -1, l.write), d.Watch(l.watch)}
 	check("the library's", false, false)
 	unwatch := d.Watch(func(*Variable, []byte) {})
-	check("an application watcher", false, true)
+	check("an application watcher (on the dictionary's goroutine)", false, false)
 	unwatch()
 	unwatch() // a second cancel changes nothing
 	check("watcher cancelled", false, false)

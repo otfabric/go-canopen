@@ -40,6 +40,7 @@ type Option func(*options)
 
 type options struct {
 	log     *slog.Logger
+	queue   int
 	onError func(pdo.ErrorEvent)
 	onRx    func(Event)
 }
@@ -56,25 +57,35 @@ func WithLogger(l *slog.Logger) Option {
 // WithErrorHandler sets the function a [Consumer] reports the emergencies
 // 0x8230 ([EMCYDAMNoObject]) and 0x8210 (pdo.EMCYPDOLength) to, once when
 // one appears (Active true) and once when it is resolved. The PDO field is
-// the RPDO number. It is called from the service goroutine, one call at a
-// time, and must not block for long: no MPDO is received while it runs.
-// It may call the consumer's methods, and [Consumer.Close], which then
-// does not wait for that goroutine. A handler that does not return
-// normally is logged with its stack, and the consumer goes on.
+// the RPDO number. It is called in order, one call at a time, on a
+// goroutine of its own: the consumer does not wait for it. At most
+// [WithEventQueue] events wait for it; when the queue is full the oldest
+// is dropped, counted (ConsumerStats.EventsDropped) and reported in the
+// next event delivered (LostBefore). It may call the consumer's methods
+// and [Consumer.Close]. A handler that does not return normally is
+// logged with its stack, and the consumer goes on.
 func WithErrorHandler(f func(pdo.ErrorEvent)) Option {
 	return func(o *options) { o.onError = f }
 }
 
-// WithReceiveHandler sets a function a [Consumer] calls, from its
-// goroutine, after it has written a received value to the dictionary.
-// The rules of [WithErrorHandler] apply; the event's Data is the
-// handler's own.
+// WithReceiveHandler sets a function a [Consumer] calls after it has
+// written a received value to the dictionary. The rules of
+// [WithErrorHandler] apply, with a queue of its own; the event's Data is
+// the handler's own.
 func WithReceiveHandler(f func(Event)) Option {
 	return func(o *options) { o.onRx = f }
 }
 
+// DefaultEventQueue is how many events wait at most for each handler of
+// a [Consumer], unless [WithEventQueue] sets another size.
+const DefaultEventQueue = 64
+
+// WithEventQueue sets how many events wait at most for each handler of a
+// [Consumer] (default [DefaultEventQueue]; a value below 1 is 1).
+func WithEventQueue(n int) Option { return func(o *options) { o.queue = max(n, 1) } }
+
 func buildOptions(opts []Option) options {
-	o := options{log: slog.New(slog.DiscardHandler)}
+	o := options{log: slog.New(slog.DiscardHandler), queue: DefaultEventQueue}
 	for _, f := range opts {
 		f(&o)
 	}

@@ -55,23 +55,23 @@ reset (and after a reset the NMT Authorizer refused).
 | Service | Stats type | Counters |
 |---------|------------|----------|
 | SDO client | `sdo.ClientStats` | uploads, downloads, blockTransfers, bytesUploaded, bytesDownloaded, failed, abortsSent, abortsReceived, timeouts, retries, reacks, ignored |
-| SDO server | `sdo.ServerStats` | requests, uploads, downloads, blockTransfers, protocolSwitch, bytesUploaded, bytesDownloaded, abortsSent, abortsReceived, timeouts, restarts, reacks, ignored |
+| SDO server | `sdo.ServerStats` | requests, uploads, downloads, blockTransfers, protocolSwitch, bytesUploaded, bytesDownloaded, abortsSent, abortsReceived, timeouts, restarts, reacks, ignored, handlerAbandoned |
 | NMT master | `nmt.MasterStats` | sent |
-| NMT slave | `nmt.SlaveStats` | commands (addressed to the node), refused (by `WithAuthorizer`), ignored, invalid, bootUps, resets |
+| NMT slave | `nmt.SlaveStats` | commands (addressed to the node), refused (by `WithAuthorizer`), ignored, invalid, bootUps, resets, handlerTimeouts, handlersSkipped, eventsDropped, handlerAbandoned |
 | Heartbeat producer | `nmt.HeartbeatProducerStats` | sent, skipped (Initialising), errors |
-| Heartbeat consumer | `nmt.HeartbeatConsumerStats` | received, invalid, bootUps, timeouts |
-| Guard master / responder | `nmt.GuardStats` | requests, responses, missed, toggleErrors, timeouts, errors |
-| TPDO | `pdo.TPDOStats` | sent, sendErrors, readErrors, unchanged, syncs, rtrs, eventTimers, windowMissed (synchronous transmissions discarded at the end of the SYNC window) |
-| RPDO | `pdo.RPDOStats` | received, applied, ignored, short, long, overwritten, writeErrors, timeouts, outsideWindow (synchronous PDOs received after the SYNC window) |
-| MPDO producer / consumer | `mpdo.ProducerStats`, `ConsumerStats` | sent, sendErrors, refused, inhibited / received, ignored, short, wrongMode, otherNode, notDispatched, noObject, notMappable, writeErrors, applied |
-| LSS master / slave | `lss.MasterStats`, `SlaveStats` | sent, responses, unexpected, timeouts, retries, queries, restarts, assigned, conflicts, refusals, inquiries, identifies, selections, activations / received, ignored, responses, sendErrors, selected, nodeIds, refused, stores |
-| USDO client / server | `usdo.ClientStats`, `ServerStats` | uploads, downloads, bulk, bytesUploaded, bytesDownloaded, failed, abortsSent, abortsReceived, timeouts, ignored / requests, uploads, downloads, segmented, bulk, bytes, aborts, timeouts, restarts, busy, duplicates, remote (routed requests ignored), ignored, sendErrors |
-| PDO listener (master) | `pdo.ListenerStats` | received, errors |
-| SYNC producer / consumer | `syncobj.ProducerStats`, `ConsumerStats` | sent, errors / received, lengthErrors, counterErrors |
-| EMCY producer / consumer | `emcy.ProducerStats`, `ConsumerStats` | sent, queued, suppressed, dropped, errors / received, resets, invalid |
-| TIME producer / consumer | `timestamp.ProducerStats`, `ConsumerStats` | sent, errors / received, ignored, invalid |
-| Node | `node.Stats` | nodeId, state, resets, suppressed (EMCY/SYNC/TIME not sent outside Pre-operational and Operational), and the stats of every service above (TPDO, RPDO, mpdoProducer and mpdoConsumer keyed by PDO number; lss with `WithLSS`; usdo with `WithFD`) |
-| Master | `master.Stats` | nmt, heartbeat, emcy, sync, time, the SDO client stats per node, lss (the LSS master), usdo (the USDO client of `WithFD` / `WithUSDOClient`), eventsDropped (bus-driven events dropped from the full event queue, `WithEventQueue`) |
+| Heartbeat consumer | `nmt.HeartbeatConsumerStats` | received, invalid, bootUps, timeouts, eventsDropped, handlerAbandoned |
+| Guard master / responder | `nmt.GuardStats` | requests, responses, missed, toggleErrors, timeouts, errors, eventsDropped, handlerAbandoned |
+| TPDO | `pdo.TPDOStats` | sent, sendErrors, readErrors, unchanged, syncs, rtrs, eventTimers, windowMissed (synchronous transmissions discarded at the end of the SYNC window), busy, syncsDropped (SYNCs replaced while one waited for the TPDO's goroutine), clockTimeouts |
+| RPDO | `pdo.RPDOStats` | received, applied, ignored, short, long, overwritten, writeErrors, timeouts, outsideWindow (synchronous PDOs received after the SYNC window), busy, dropped (PDOs the bus dropped), coalesced (PDOs replaced while one waited to be written), eventsDropped, handlerAbandoned, clockTimeouts |
+| MPDO producer / consumer | `mpdo.ProducerStats`, `ConsumerStats` | sent, sendErrors, refused, inhibited / received, ignored, short, wrongMode, otherNode, notDispatched, noObject, notMappable, writeErrors, applied, lost, abandoned, eventsDropped, handlerAbandoned |
+| LSS master / slave | `lss.MasterStats`, `SlaveStats` | sent, responses, unexpected, timeouts, retries, queries, restarts, assigned, conflicts, refusals, inquiries, identifies, selections, activations / received, ignored, responses, sendErrors, selected, nodeIds, refused, stores, handlerAbandoned |
+| USDO client / server | `usdo.ClientStats`, `ServerStats` | uploads, downloads, bulk, bytesUploaded, bytesDownloaded, failed, abortsSent, abortsReceived, timeouts, ignored / requests, uploads, downloads, segmented, bulk, bytes, aborts, timeouts, restarts, busy, duplicates, remote (routed requests ignored), ignored, sendErrors, abandoned, eventsDropped |
+| PDO listener (master) | `pdo.ListenerStats` | received, errors, lost, eventsDropped, handlerAbandoned |
+| SYNC producer / consumer | `syncobj.ProducerStats`, `ConsumerStats` | sent, errors / received, lengthErrors, counterErrors, eventsDropped, handlerAbandoned |
+| EMCY producer / consumer | `emcy.ProducerStats`, `ConsumerStats` | sent, queued, suppressed, dropped, errors, clockFailures / received, resets, invalid, dropped (messages the bus dropped), eventsDropped, handlerAbandoned |
+| TIME producer / consumer | `timestamp.ProducerStats`, `ConsumerStats` | sent, errors, clockFailures / received, ignored, invalid, eventsDropped, handlerAbandoned |
+| Node | `node.Stats` | nodeId, state, resets, suppressed (EMCY/SYNC/TIME not sent outside Pre-operational and Operational), eventsDropped, handlerAbandoned, logsDropped, storeBusy, storeAbandoned, storeResetSkipped, and the stats of every service above (TPDO, RPDO, mpdoProducer and mpdoConsumer keyed by PDO number; lss with `WithLSS`; usdo with `WithFD`) |
+| Master | `master.Stats` | nmt, heartbeat, emcy, sync, time, the SDO client stats per node, lss (the LSS master), usdo (the USDO client of `WithFD` / `WithUSDOClient`), eventsDropped (bus-driven events dropped from the full event queue, `WithEventQueue`), handlerAbandoned |
 
 ## Events
 
@@ -90,9 +90,28 @@ reset (and after a reset the NMT Authorizer refused).
 | `node.Node` | `WithStateHandler`, `WithHeartbeatHandler`, `WithTimeHandler` | as the services above |
 | `master.Master` | `WithEventHandler` | `master.Event`: boot-up, state-change, heartbeat-lost, heartbeat-resumed, emcy, boot-done, boot-failed, network-boot-done, network-boot-failed, guarding-lost, guarding-resumed, node-error, lss-assigned (`Event.LSS`: address and node-ID); `Status` holds the CiA 302 boot status |
 
-Handlers run on the service's goroutine and must not block for long. The
-master's handler is the exception: its events are queued and delivered
-in order on a goroutine of their own, so it may call the master. Events
+Since v0.10.0 no handler runs on the goroutine that receives frames,
+supervises or keeps time: every service queues its events and delivers
+them in order on a goroutine of its own, one call at a time, so a slow
+handler delays neither the service nor any other node's supervision.
+The queues are bounded (`WithEventQueue` of `nmt`, `emcy`, `syncobj`,
+`timestamp`, `pdo`, `mpdo`, `node`, with the package's `DefaultEventQueue`:
+256 for `nmt`, `emcy`, `node` and `cia402` (`DriveConfig.EventQueue`), 64
+for `pdo` and `mpdo`, 16 for `syncobj` and `timestamp`; 256 events of
+`usdo.WithEvents`).
+When a queue is full its oldest event is dropped, counted in the
+service's `EventsDropped` and announced with the next delivered event
+(`LostBefore`); frames the bus dropped before a delivered one
+(`canbus.Frame.LostBefore`) are added to it, and counted in `Dropped`
+(`pdo.RPDOStats`, `emcy.ConsumerStats`) or `Lost`
+(`mpdo.ConsumerStats`, `pdo.ListenerStats`). `Close` delivers the queued
+events for at most one second and abandons a handler still running
+(`HandlerAbandoned`). The handlers the NMT slave must wait for (the
+transition, reset and boot-up handlers) and the Authorizers run with a
+bounded wait (`nmt.WithHandlerTimeout`; `HandlerTimeouts`,
+`HandlersSkipped`). The master's events are queued and delivered
+in order on a goroutine of their own, so its handler may call the
+master. Events
 driven by bus frames (boot-up, state-change, emcy) wait in a bounded
 queue (`master.WithEventQueue`, default `master.DefaultEventQueue` =
 4096); when it is full the oldest of them is dropped and counted in
@@ -120,12 +139,17 @@ carries the same one):
 
 None of them reports that a peer received an answer: CAN has no
 acknowledgement a node sees beyond the frame's ACK slot. A server that
-cannot send reports the bus's error in `Err`. The facts are delivered
-synchronously on the service's goroutine (the consumer runs on a
-goroutine of its own while the service waits, and must return at once):
-nothing is queued or dropped, and a consumer that panics or calls
-`runtime.Goexit` is logged and changes nothing the service does. An
-application that forwards facts elsewhere owns the queue. With no
+cannot send reports the bus's error in `Err`. The facts of `sdo.Server`
+and `lss.Slave` are delivered synchronously on the service's goroutine
+(the consumer runs on a goroutine of its own while the service waits,
+and must return at once): nothing is queued or dropped. Since v0.10.0
+the facts of `usdo.Server` and `nmt.Slave` are queued as their other
+events are (bounded, the oldest dropped and counted in `EventsDropped`,
+announced with `LostBefore`), so that a slow consumer delays no NMT
+command and no other USDO transfer. A consumer that panics or calls
+`runtime.Goexit` is logged and changes nothing the service does; one
+still running at `Close` is abandoned (`HandlerAbandoned`). An
+application that forwards facts elsewhere owns its own queue. With no
 decision point and no consumer configured, nothing is built: the
 allocation budgets of the SDO server's transfer (`sdo.TestUnsetPathAllocations`)
 and of a PDO (`pdo.TestUnsetPathAllocations`) are pinned, measured with

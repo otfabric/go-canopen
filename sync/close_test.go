@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 )
 
@@ -103,6 +104,7 @@ func TestConsumerHandler(t *testing.T) {
 		t.Fatal("the second SYNC was not delivered, or Close called from the handler did not return")
 	}
 	_ = c.Close()
+	waitEntries(func() string { mu.Lock(); defer mu.Unlock(); return buf.String() }, 1)
 	mu.Lock()
 	entries := buf.String()
 	mu.Unlock()
@@ -114,3 +116,15 @@ func TestConsumerHandler(t *testing.T) {
 type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// waitEntries waits until the log holds n entries of a callback that did
+// not return normally: the handlers and the log records run on goroutines
+// of their own.
+func waitEntries(read func() string, n int) {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		callback.SettleLogs(time.Second)
+		if strings.Count(read(), `msg="callback did not return normally"`) >= n {
+			return
+		}
+	}
+}

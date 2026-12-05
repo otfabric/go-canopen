@@ -66,9 +66,8 @@ func TestDriveOverSDO(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.rec.wait(t, "error reset", emcyFrom(5, emcy.CodeNoError))
-	if userErrs.Load() < 2 {
-		t.Fatalf("user OnError called %d times", userErrs.Load())
-	}
+	// OnError is called on the drive's delivery goroutine.
+	nettest.Eventually(t, 3*time.Second, "user OnError called twice", func() bool { return userErrs.Load() >= 2 })
 	if st, _ := ctl.State(ctx); st != cia402.OperationEnabled {
 		t.Fatalf("drive state %s", st)
 	}

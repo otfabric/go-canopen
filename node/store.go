@@ -3,11 +3,15 @@
 package node
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/cdcf"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/od"
 	"github.com/otfabric/go-canopen/store"
@@ -17,17 +21,101 @@ import (
 // [WithStore].
 var ErrNoStore = errors.New("node: no parameter store")
 
+// ErrStoreUncertain reports a store transaction that did not end within
+// its bound ([WithStoreTimeouts]): the store's call goes on on its own
+// goroutine, and whether the parameters were saved is not known. Every
+// transaction is refused until that call returns.
+var ErrStoreUncertain = errors.New("node: the parameter store did not answer in time: outcome unknown")
+
+// errStoreBusy is the error of a transaction requested while another
+// runs (or an abandoned one still runs).
+var errStoreBusy = fmt.Errorf("node: parameter store in use: %w", canopen.ErrBusy)
+
+// storeTx runs f, a transaction of the application's store, with the
+// store's reservation held: it waits at most wait for the reservation
+// (0: not at all) and at most bound for f, which runs on a goroutine of
+// its own. A transaction that does not end in time is abandoned: it keeps
+// the reservation until it returns, so that no other transaction runs
+// meanwhile, and the caller gets ErrStoreUncertain. A store call that
+// does not return normally is logged and fails the transaction.
+func (n *Node) storeTx(name string, wait, bound time.Duration, f func() error) error {
+	if !n.reserveStore(wait) {
+		n.storeBusy.Add(1)
+		return fmt.Errorf("node: %s: %w", name, errStoreBusy)
+	}
+	var err error
+	fail, r := callback.CallCtx(context.Background(), bound, "store", callback.Func(func() { err = f() }), n.releaseStore)
+	if r == callback.Abandoned {
+		n.storeAbandoned.Add(1)
+		n.log.Warn("node: parameter store did not answer in time", "transaction", name, "bound", bound)
+		return fmt.Errorf("node: %s: %w", name, ErrStoreUncertain)
+	}
+	n.releaseStore()
+	if fail != nil {
+		fail.Report(n.log)
+		return fmt.Errorf("node: %s: store call did not return normally: %w", name, canopen.AbortHardware)
+	}
+	if err != nil {
+		return fmt.Errorf("node: %s: %w", name, err)
+	}
+	return nil
+}
+
+// reserveStore takes the store's reservation, waiting at most wait.
+func (n *Node) reserveStore(wait time.Duration) bool {
+	select {
+	case n.storeSem <- struct{}{}:
+		return true
+	default:
+	}
+	if wait <= 0 {
+		return false
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case n.storeSem <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+func (n *Node) releaseStore() { <-n.storeSem }
+
 // loadStored applies the saved values of the areas a reset (or the
 // creation of the node, kind 0) restores: everything for a reset node or
 // the creation, the communication area for a reset communication.
 func (n *Node) loadStored(kind nmt.ResetKind) error {
+	return n.loadStoredWithin(kind, n.cfg.storeTO, n.cfg.storeTO)
+}
+
+// loadStoredReset is loadStored in an NMT reset: the wait for a
+// transaction in progress and the load together are bounded by the reset
+// bound, so that the NMT slave goes on with its next command. Past it the
+// reset goes on with the values the dictionary holds.
+func (n *Node) loadStoredReset(kind nmt.ResetKind) error {
+	start := time.Now()
+	err := n.loadStoredWithin(kind, n.cfg.resetTO, func() time.Duration {
+		return max(n.cfg.resetTO-time.Since(start), time.Millisecond)
+	}())
+	if err != nil {
+		n.storeSkipped.Add(1)
+	}
+	return err
+}
+
+func (n *Node) loadStoredWithin(kind nmt.ResetKind, wait, bound time.Duration) error {
 	s := n.cfg.store
 	if s == nil {
 		return nil
 	}
-	entries, err := s.Load()
-	if err != nil {
-		return fmt.Errorf("node: load parameters: %w", err)
+	var entries []cdcf.Entry
+	if err := n.storeTx("load parameters", wait, bound, func() (err error) {
+		entries, err = s.Load()
+		return err
+	}); err != nil {
+		return err
 	}
 	first, last := nmt.CommunicationAreaFirst, nmt.ApplicationAreaLast
 	if kind == nmt.ResetCommunication {
@@ -85,6 +173,9 @@ func (n *Node) storeHook(sig uint32, do func(uint8) error) od.WriteHook {
 		}
 		if err := do(v.SubIndex); err != nil {
 			n.log.Warn("node: parameter store request failed", "sub", v.SubIndex, "error", err)
+			if errors.Is(err, canopen.ErrBusy) {
+				return canopen.AbortLocalControl
+			}
 			if ac, ok := errors.AsType[canopen.AbortCode](err); ok {
 				return ac
 			}
@@ -99,7 +190,10 @@ func (n *Node) storeHook(sig uint32, do func(uint8) error) od.WriteHook {
 // [store.Application], [store.Manufacturer]) to the store of
 // [WithStore], as a write of "save" to 0x1010 does. The parameters are
 // the sub-objects with access rw ([store.Parameter]). Values saved
-// earlier for other groups are kept.
+// earlier for other groups are kept. It fails with an error wrapping
+// [canopen.ErrBusy] while another store transaction runs, and with one
+// wrapping [ErrStoreUncertain] when the store does not answer in time
+// ([WithStore]).
 func (n *Node) SaveParameters(group uint8) error {
 	s := n.cfg.store
 	if s == nil {
@@ -109,14 +203,16 @@ func (n *Node) SaveParameters(group uint8) error {
 	if !ok {
 		return fmt.Errorf("node: store group %d: %w", group, canopen.AbortTransfer)
 	}
-	n.storeMu.Lock()
-	defer n.storeMu.Unlock()
-	saved, err := s.Load()
-	if err != nil {
-		return fmt.Errorf("node: save parameters: %w", err)
-	}
-	if err := s.Save(store.Merge(saved, store.Snapshot(n.d, first, last), first, last)); err != nil {
-		return fmt.Errorf("node: save parameters: %w", err)
+	// The snapshot is the library's, taken before the store runs.
+	snap := store.Snapshot(n.d, first, last)
+	if err := n.storeTx("save parameters", 0, n.cfg.storeTO, func() error {
+		saved, err := s.Load()
+		if err != nil {
+			return err
+		}
+		return s.Save(store.Merge(saved, snap, first, last))
+	}); err != nil {
+		return err
 	}
 	n.log.Info("node parameters saved", "group", group)
 	return nil
@@ -135,14 +231,14 @@ func (n *Node) RestoreDefaults(group uint8) error {
 	if !ok {
 		return fmt.Errorf("node: restore group %d: %w", group, canopen.AbortTransfer)
 	}
-	n.storeMu.Lock()
-	defer n.storeMu.Unlock()
-	saved, err := s.Load()
-	if err != nil {
-		return fmt.Errorf("node: restore defaults: %w", err)
-	}
-	if err := s.Save(store.Without(saved, first, last)); err != nil {
-		return fmt.Errorf("node: restore defaults: %w", err)
+	if err := n.storeTx("restore defaults", 0, n.cfg.storeTO, func() error {
+		saved, err := s.Load()
+		if err != nil {
+			return err
+		}
+		return s.Save(store.Without(saved, first, last))
+	}); err != nil {
+		return err
 	}
 	n.log.Info("node defaults restored", "group", group)
 	return nil

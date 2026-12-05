@@ -11,10 +11,17 @@ Conventions shared by every package:
   is safe to call more than once and from several goroutines, waits for
   the service's goroutine, and may be called from the service's own
   handlers; afterwards the service's operations fail with `ErrClosed`.
-- Handlers run for the service's goroutine, one call at a time (since
-  v0.7.0 on a goroutine of their own while the service's waits). One that
-  panics or calls `runtime.Goexit` is logged with its stack, and the
-  service goes on.
+  Since v0.10.0 its wait for the application's code is bounded: a
+  callback still running is abandoned and counted (`HandlerAbandoned`).
+- Since v0.10.0 handlers run on a delivery goroutine of the service, one
+  call at a time, in order, never on the goroutine that receives frames:
+  events wait in a bounded queue (`WithEventQueue`) that drops its oldest
+  event when full, counts it (`EventsDropped`) and announces it with the
+  next one (`LostBefore`). Callbacks the service must wait for
+  (decisions, the NMT transition, reset and boot-up handlers, hooks,
+  clocks, the parameter store) run on a goroutine of their own with a
+  bounded wait. One that panics or calls `runtime.Goexit` is logged with
+  its stack, and the service goes on.
 - Decision points (since v0.7.0): `WithAuthorizer` of `sdo` and `usdo`
   servers, the `nmt` slave and the `lss` slave, of the shape
   `func(ctx, req) error` (nil allows, an error refuses), with a typed

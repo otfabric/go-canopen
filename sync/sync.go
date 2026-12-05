@@ -36,8 +36,20 @@ type config struct {
 	window      time.Duration
 	windowSet   bool
 	handler     func(Event)
+	queue       int
 	fd, brs     bool
 }
+
+// DefaultEventQueue is how many SYNCs wait at most for the handler of a
+// [Consumer] ([WithEventQueue]).
+const DefaultEventQueue = 16
+
+// WithEventQueue sets how many SYNCs wait at most for the handler of a
+// [Consumer] (default [DefaultEventQueue]; a value below 1 is 1). A SYNC
+// that finds the queue full replaces the oldest waiting one, which is
+// counted (ConsumerStats.EventsDropped) and announced with the next one
+// (Event.LostBefore).
+func WithEventQueue(n int) Option { return func(c *config) { c.queue = max(n, 1) } }
 
 func newConfig(opts []Option) config {
 	c := config{log: discard, cob: canopen.COBID(canopen.FuncSYNC)}
@@ -91,12 +103,16 @@ func WithOverflow(n uint8) Option { return func(c *config) { c.overflow, c.overf
 // 0: no window, or 0x1007 with a dictionary).
 func WithWindow(d time.Duration) Option { return func(c *config) { c.window, c.windowSet = d, true } }
 
-// WithHandler calls h for every SYNC a [Consumer] receives, on its
-// goroutine, one call at a time; h must not block for long (synchronous
-// PDOs are due, and no SYNC is received while it runs). It may call the
-// consumer's methods, and [Consumer.Close], which then does not wait for
-// that goroutine. A handler that does not return normally is logged with
-// its stack, and the next SYNC is delivered.
+// WithHandler calls h for every SYNC a [Consumer] receives, in order, one
+// call at a time, on a goroutine of the consumer's own, never on the
+// goroutine receiving the SYNCs, which goes on while it runs (the SYNCs
+// wait in a bounded queue, [WithEventQueue]; Event.WindowEnd still dates
+// from the reception). It may call the consumer's methods, and
+// [Consumer.Close], which then returns at once. Close waits at most one
+// second for the queued SYNCs; past it a handler still running is left
+// running and counted (ConsumerStats.HandlerAbandoned). A handler that
+// does not return normally is logged with its stack, and the next SYNC
+// is delivered.
 func WithHandler(h func(Event)) Option { return func(c *config) { c.handler = h } }
 
 // WithFD selects CANopen FD (CiA 1301), which carries every protocol in

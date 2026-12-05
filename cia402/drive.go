@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -42,12 +45,37 @@ type DriveConfig struct {
 	HomeSwitch int32
 	// OnError is called with the error code when a fault occurs (see
 	// [Drive.InjectFault]) and with 0 when the fault is reset, e.g. to emit
-	// an EMCY message (0x5xxx, 0xFF00...) and an error reset. It runs without
-	// locks held.
+	// an EMCY message (0x5xxx, 0xFF00...) and an error reset.
+	//
+	// OnError and OnTransition are called in order, one call at a time, on
+	// a goroutine of the drive's own, never on the goroutine that wrote
+	// the controlword (an RPDO's, the SDO server's): the calls wait in a
+	// bounded queue (EventQueue). A call that finds the queue full
+	// replaces the oldest waiting one, which is counted
+	// ([Drive.EventsDropped]) and announced with a warning on Logger
+	// before the next call. [Drive.Close] waits at most one second for the
+	// queued calls.
 	OnError func(code uint16)
-	// OnTransition is called after every state transition with its number;
-	// it runs without locks held.
+	// OnTransition is called after every state transition with its number
+	// (see OnError).
 	OnTransition func(from, to State, transition int)
+	// EventQueue is how many calls of OnError and OnTransition wait at
+	// most (default [DefaultEventQueue]).
+	EventQueue int
+	// Logger receives the warning about dropped calls and the failures of
+	// the callbacks (default: none).
+	Logger *slog.Logger
+}
+
+// DefaultEventQueue is the default of DriveConfig.EventQueue.
+const DefaultEventQueue = 256
+
+// driveCall is a queued call of OnError (transition 0) or OnTransition.
+type driveCall struct {
+	from, to   State
+	transition int
+	code       uint16
+	isError    bool
 }
 
 // Drive is a CiA 402 device model on an object dictionary with a simple,
@@ -134,7 +162,8 @@ type Drive struct {
 	ver, pubVer uint64
 	publishing  bool
 	published   outputs
-	events      []func()
+	events      []func() // calls of the library's callbacks (callback.Library), run by flush
+	q           *deliver.Queue[driveCall]
 	unhook      []func() // removes the write hooks and the watcher
 }
 
@@ -155,6 +184,7 @@ func NewDrive(dict *od.Dictionary, cfg DriveConfig) (*Drive, error) {
 		modes = SimulatedModes
 	}
 	d := &Drive{dict: dict, cfg: cfg, state: NotReadyToSwitchOn, remote: true, modes: map[Mode]bool{}}
+	d.newQueue()
 	for _, m := range modes {
 		ok := false
 		for _, s := range SimulatedModes {
@@ -188,7 +218,9 @@ func NewDrive(dict *od.Dictionary, cfg DriveConfig) (*Drive, error) {
 		IndexHaltOptionCode, IndexFaultReactionOptionCode} {
 		d.unhook = append(d.unhook, dict.OnWrite(idx, 0, d.checkOptionCode))
 	}
-	d.unhook = append(d.unhook, dict.Watch(d.watch))
+	// The drive model is the library's: its watcher runs on the writer's
+	// goroutine, so the statusword follows the write at once.
+	d.unhook = append(d.unhook, dict.Watch(callback.Lib(d.watch)))
 	d.mu.Lock()
 	d.ver++
 	d.mu.Unlock()
@@ -202,7 +234,8 @@ func (d *Drive) Dictionary() *od.Dictionary { return d.dict }
 // Close detaches the drive from the dictionary: its write hooks and its
 // watcher are removed, so writes are no longer checked or processed, and
 // Step does nothing. It is safe to call more than once and from several
-// goroutines.
+// goroutines, and from a callback. It waits at most one second for the
+// queued calls of OnError and OnTransition.
 func (d *Drive) Close() {
 	d.mu.Lock()
 	hs := d.unhook
@@ -212,6 +245,46 @@ func (d *Drive) Close() {
 	for _, rm := range hs {
 		rm()
 	}
+	if d.q != nil {
+		d.q.Close(0)
+	}
+}
+
+// EventsDropped returns how many calls of OnError and OnTransition were
+// dropped because the queue was full, or discarded by Close.
+func (d *Drive) EventsDropped() uint64 {
+	st := d.q.Stats() // a nil queue (no callbacks) counts nothing
+	return st.Dropped + st.Discarded
+}
+
+// newQueue sets up the delivery of the application's callbacks; the
+// library's (a node's, callback.Library) run inline.
+func (d *Drive) newQueue() {
+	onErr, onTr := d.cfg.OnError, d.cfg.OnTransition
+	appErr := onErr != nil && !callback.IsLibrary(onErr)
+	appTr := onTr != nil && !callback.IsLibrary(onTr)
+	if !appErr && !appTr {
+		return
+	}
+	log := d.cfg.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	log = callback.Logger(log)
+	size := d.cfg.EventQueue
+	if size <= 0 {
+		size = DefaultEventQueue
+	}
+	d.q = deliver.New("drive callback", size, log, func(c driveCall, lost uint64) {
+		if lost > 0 {
+			log.Warn("cia402: drive callbacks dropped: the queue was full", "dropped", lost)
+		}
+		if c.isError {
+			onErr(c.code)
+		} else {
+			onTr(c.from, c.to, c.transition)
+		}
+	})
 }
 
 // --- dictionary access (no drive lock needed: the dictionary has its own)
@@ -453,13 +526,21 @@ func (d *Drive) transitionLocked(to State, t int) {
 		d.pending = nil
 	}
 	if cb := d.cfg.OnTransition; cb != nil {
-		d.events = append(d.events, func() { cb(from, to, t) })
+		if callback.IsLibrary(cb) {
+			d.events = append(d.events, func() { cb(from, to, t) })
+		} else {
+			d.q.Push(driveCall{from: from, to: to, transition: t})
+		}
 	}
 }
 
 func (d *Drive) notifyErrorLocked(code uint16) {
 	if cb := d.cfg.OnError; cb != nil {
-		d.events = append(d.events, func() { cb(code) })
+		if callback.IsLibrary(cb) {
+			d.events = append(d.events, func() { cb(code) })
+		} else {
+			d.q.Push(driveCall{code: code, isError: true})
+		}
 	}
 }
 

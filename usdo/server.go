@@ -13,7 +13,9 @@ import (
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
+	"github.com/otfabric/go-canopen/internal/odcode"
 	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -36,12 +38,41 @@ type ServerStats struct {
 	Remote          uint64 `json:"remote"`          // remote (routed) requests ignored: not supported
 	Ignored         uint64 `json:"ignored"`         // messages ignored: malformed, from no valid node, while disabled
 	SendErrors      uint64 `json:"sendErrors"`      // responses the bus failed to send
+	// Abandoned counts the dictionary accesses (hooks, watchers) and
+	// decisions Close did not wait for.
+	Abandoned uint64 `json:"abandoned"`
+	// EventsDropped counts the events of [WithEvents] dropped because the
+	// handler's queue was full, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
 }
 
 type serverStats struct {
 	requests, uploads, downloads, segmented, bulk, bytesUp, bytesDown        atomic.Uint64
 	abortsSent, abortsReceived, timeouts, restarts, busy, dups, remote, ignr atomic.Uint64
-	sendErrors                                                               atomic.Uint64
+	sendErrors, abandoned                                                    atomic.Uint64
+}
+
+// job is the decision and dictionary access of a transfer that runs the
+// application's code (the Authorizer, a hook), done on a goroutine of its
+// own so that the server goes on with the other clients: its result
+// (pre) is taken up by replay on the server's goroutine.
+type job struct {
+	k      sessKey
+	gen    uint64
+	x      transfer
+	pre    *prepared
+	fail   *callback.Failure
+	replay func() []reply
+}
+
+// prepared is the result of a job: while replay runs, decide, dictRead,
+// dictWrite and checkDownload answer from it instead of deciding and
+// accessing again.
+type prepared struct {
+	code      AbortCode
+	data      []byte
+	err       error
+	abandoned bool // the decision was abandoned
 }
 
 // sessKey identifies a transfer: the client and its session-ID.
@@ -83,12 +114,16 @@ type session struct {
 // SDO abort code ([FromSDO]). Downloads of more than [MaxExpedited] bytes
 // are buffered and written once, when complete.
 //
-// The hooks and watchers of the dictionary run on the server's
-// goroutine: while one runs the server answers nothing. A hook may call
-// the server's methods and [Server.Close] (see there). A hook or watcher
-// that does not return normally is logged with its stack ("callback did
-// not return normally"), the transfer is aborted, and the server goes
-// on.
+// A transfer whose access runs the application's code (a hook of the
+// object, the Authorizer) runs that access on a goroutine of its own, so
+// that the server goes on answering the other clients and sessions; at
+// most [WithMaxSessions] such accesses run at once, and one more is
+// refused with [AbortBusy]. An access without application code runs on
+// the server's goroutine. A hook may call the server's methods and
+// [Server.Close] (see there). A hook that does not return normally is
+// logged with its stack ("callback did not return normally"), the
+// transfer is aborted, and the server goes on. The dictionary's
+// watchers run on its own goroutine (od.Watcher).
 type Server struct {
 	bus canopen.Bus
 	d   *od.Dictionary
@@ -111,6 +146,17 @@ type Server struct {
 	// cur is the transfer the message being handled belongs to (for the
 	// events of its aborts); only the service goroutine uses it.
 	cur transfer
+
+	// The accesses running on goroutines of their own (job): the latest
+	// one of each session (inflight, by generation), how many run, and
+	// their results. Only the service goroutine uses inflight and jobs.
+	inflight map[sessKey]uint64
+	pre      *prepared // the result replay takes up (finish)
+	gen      uint64
+	jobs     int
+	jobsWG   sync.WaitGroup // the job goroutines until their access returned or was abandoned
+	results  chan job
+	evq      *deliver.Queue[Event]
 }
 
 // transfer identifies a transfer for its events.
@@ -143,7 +189,14 @@ func NewServer(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Server, erro
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
-	s := &Server{bus: bus, d: d, cfg: cfg, sessions: map[sessKey]*session{}, now: time.Now}
+	s := &Server{bus: bus, d: d, cfg: cfg, sessions: map[sessKey]*session{}, now: time.Now,
+		inflight: map[sessKey]uint64{}, results: make(chan job, cfg.sessions)}
+	if h := cfg.events; h != nil {
+		s.evq = deliver.New("usdo event handler", eventQueue, cfg.log, func(ev Event, lost uint64) {
+			ev.LostBefore = lost
+			h(ev)
+		})
+	}
 	s.enabled.Store(true)
 	return s, nil
 }
@@ -219,7 +272,7 @@ func (s *Server) Start() error {
 		if s.cfg.stopFence {
 			filters.Filters = append(filters.Filters, canbus.ExactStandard(canopen.FuncNMT))
 		}
-		sub, err := s.bus.Subscribe(canbus.WithFilters(filters))
+		sub, err := s.bus.Subscribe(canbus.WithFilters(filters), canbus.WithOverflow(canbus.DropNewest))
 		if err != nil {
 			return nil, fmt.Errorf("usdo: subscribe: %w", err)
 		}
@@ -228,19 +281,101 @@ func (s *Server) Start() error {
 }
 
 // Close stops the server and waits for its goroutine. It is safe to call
-// more than once and from several goroutines: every call returns only
-// when the goroutine has ended, that is, when a dictionary hook the
-// server was running has returned. Called from such a hook it does not
-// wait for that goroutine, which ends when the hook returns.
+// more than once and from several goroutines, and from a hook. A
+// dictionary access or decision of the application still running is
+// abandoned (it goes on on its own goroutine, the dictionary refuses its
+// writes) and counted (ServerStats.Abandoned). Close waits at most one
+// second for the queued events of [WithEvents].
 func (s *Server) Close() error {
 	s.lc.Close()
+	s.jobsWG.Wait() // each returns at once: its context ended
+	if s.evq != nil {
+		s.evq.Close(0)
+	}
 	return nil
+}
+
+// eventQueue is how many events wait at most for the handler of
+// WithEvents.
+const eventQueue = 256
+
+// runsApp reports whether a transfer of an object runs the application's
+// code: the Authorizer, or a hook (a read hook for an upload, a write hook
+// for a download) of the object.
+func (s *Server) runsApp(index uint16, sub uint8, write bool) bool {
+	return s.cfg.authorize != nil || odcode.Runs(s.d, index, sub, write)
+}
+
+// offload runs the decision and the dictionary access of a transfer of
+// session k on a goroutine of its own (bounded by the server's context:
+// Close abandons it) when they run the application's code, and replay on
+// the server's goroutine with their result; it reports false when they
+// run here instead: no application code, or replay itself. A new request
+// of the session meanwhile replaces the job: its result is dropped. At
+// most WithMaxSessions jobs run; one more is refused with AbortBusy.
+func (s *Server) offload(k sessKey, refuse func(AbortCode) []reply, dest Address, xfer TransferType, index uint16, sub uint8, data []byte, replay func() []reply) ([]reply, bool) {
+	write := s.cur.op == OpDownload
+	if s.pre != nil || !s.runsApp(index, sub, write) {
+		return nil, false
+	}
+	if s.jobs >= s.cfg.sessions {
+		s.st.busy.Add(1)
+		return refuse(AbortBusy), true
+	}
+	s.jobs++
+	s.gen++
+	j := job{k: k, gen: s.gen, x: s.cur, pre: &prepared{}, replay: replay}
+	s.inflight[k] = j.gen
+	ctx, p, x := s.lc.Context(), j.pre, s.cur
+	s.jobsWG.Add(1)
+	go func() {
+		defer s.jobsWG.Done()
+		fail, r := callback.CallCtx(ctx, 0, "dictionary hook", callback.Func(func() {
+			if p.code, p.abandoned = s.decideFor(x, k, dest, xfer, index, sub, data); p.code != 0 {
+				return
+			}
+			p.err = canopen.AbortGeneral // unless the access returns
+			if write {
+				p.err = s.d.Write(index, sub, data)
+			} else {
+				p.data, p.err = s.d.Read(index, sub)
+			}
+		}), nil)
+		// Counted once: the access, or the decision it abandoned (p is
+		// read only once the access returned).
+		if r == callback.Abandoned || p.abandoned {
+			s.st.abandoned.Add(1)
+		}
+		if r == callback.Abandoned {
+			return
+		}
+		j.fail = fail
+		s.results <- j // room for every job: never blocks
+	}()
+	return nil, true
+}
+
+// finish takes up a job's result on the server's goroutine: the replies
+// of its session, unless a newer request of the session replaced it.
+func (s *Server) finish(j job) []reply {
+	s.jobs--
+	if s.inflight[j.k] != j.gen {
+		return nil
+	}
+	delete(s.inflight, j.k)
+	j.fail.Report(s.cfg.log)
+	s.cur, s.pre = j.x, j.pre
+	defer func() { s.pre = nil }()
+	return j.replay()
 }
 
 // dictRead is a remote read by the server. The dictionary's read hooks
 // are the application's code: one that does not return normally is
 // logged, and the read fails with [canopen.AbortGeneral].
 func (s *Server) dictRead(index uint16, sub uint8) (data []byte, err error) {
+	if p := s.pre; p != nil {
+		return p.data, p.err
+	}
 	err = canopen.AbortGeneral
 	callback.Access(s.cfg.log, s.d, index, sub, false, func() { data, err = s.d.Read(index, sub) })
 	return data, err
@@ -249,6 +384,9 @@ func (s *Server) dictRead(index uint16, sub uint8) (data []byte, err error) {
 // dictWrite is a remote write by the server, as dictRead for the write
 // hooks and the watchers.
 func (s *Server) dictWrite(index uint16, sub uint8, data []byte) (err error) {
+	if p := s.pre; p != nil {
+		return p.err
+	}
 	err = canopen.AbortGeneral
 	callback.Access(s.cfg.log, s.d, index, sub, true, func() { err = s.d.Write(index, sub, data) })
 	return err
@@ -257,13 +395,20 @@ func (s *Server) dictWrite(index uint16, sub uint8, data []byte) (err error) {
 // Stats returns a snapshot of the counters.
 func (s *Server) Stats() ServerStats {
 	st := &s.st
-	return ServerStats{
+	out := ServerStats{
 		Requests: st.requests.Load(), Uploads: st.uploads.Load(), Downloads: st.downloads.Load(),
 		Segmented: st.segmented.Load(), Bulk: st.bulk.Load(), BytesUploaded: st.bytesUp.Load(),
 		BytesDownloaded: st.bytesDown.Load(), AbortsSent: st.abortsSent.Load(), AbortsReceived: st.abortsReceived.Load(),
 		Timeouts: st.timeouts.Load(), Restarts: st.restarts.Load(), Busy: st.busy.Load(), Duplicates: st.dups.Load(),
 		Remote: st.remote.Load(), Ignored: st.ignr.Load(), SendErrors: st.sendErrors.Load(),
+		Abandoned: st.abandoned.Load(),
 	}
+	if s.evq != nil {
+		q := s.evq.Stats()
+		out.EventsDropped = q.Dropped + q.Discarded
+		out.Abandoned += q.Abandoned
+	}
+	return out
 }
 
 // reply is a response to send to a client.
@@ -302,6 +447,10 @@ func (s *Server) run(ctx context.Context, sub *canbus.Subscription) {
 		case <-timer.C:
 		case f := <-sub.Frames():
 			for _, r := range s.handle(&f) {
+				s.send(ctx, r)
+			}
+		case j := <-s.results:
+			for _, r := range s.finish(j) {
 				s.send(ctx, r)
 			}
 		}
@@ -373,10 +522,10 @@ func (s *Server) completes(rs []reply) []reply {
 	return rs
 }
 
-// emit reports an event.
+// emit reports an event to the handler of WithEvents, through its queue.
 func (s *Server) emit(ev Event) {
-	if h := s.cfg.events; h != nil {
-		callback.Do(s.cfg.log, "usdo event handler", func() { h(ev) })
+	if s.evq != nil {
+		s.evq.Push(ev)
 	}
 }
 
@@ -384,33 +533,42 @@ func (s *Server) emit(ev Event) {
 // and returns the abort code of a refusal (0: allowed). It reports the
 // decision.
 func (s *Server) decide(k sessKey, dest Address, xfer TransferType, index uint16, sub uint8, data []byte) AbortCode {
+	if p := s.pre; p != nil {
+		return p.code // decided by the job
+	}
+	code, _ := s.decideFor(s.cur, k, dest, xfer, index, sub, data)
+	return code
+}
+
+// decideFor is decide for transfer x; it may run on a job's goroutine.
+func (s *Server) decideFor(x transfer, k sessKey, dest Address, xfer TransferType, index uint16, sub uint8, data []byte) (AbortCode, bool) {
 	a := s.cfg.authorize
 	if a == nil {
-		return 0
+		return 0, false
 	}
 	v, err := s.d.Variable(index, sub)
 	switch {
 	case err != nil:
-		return codeOf(err)
-	case s.cur.op == OpUpload && !v.Access.Readable():
-		return AbortWriteOnly
-	case s.cur.op == OpDownload:
+		return codeOf(err), false
+	case x.op == OpUpload && !v.Access.Readable():
+		return AbortWriteOnly, false
+	case x.op == OpDownload:
 		if err := od.Validate(v, data); err != nil {
-			return codeOf(err)
+			return codeOf(err), false
 		}
 	default:
 		data = nil
 	}
-	req := Request{ID: s.cur.id, Op: s.cur.op, Transfer: xfer, Client: k.client, Session: k.id, Dest: dest, Index: index, SubIndex: sub, Data: data}
+	req := Request{ID: x.id, Op: x.op, Transfer: xfer, Client: k.client, Session: k.id, Dest: dest, Index: index, SubIndex: sub, Data: data}
 	ctx, cancel := context.WithTimeout(s.lc.Context(), s.cfg.timeout)
 	defer cancel()
-	err = callback.Decide(ctx, s.cfg.log, "usdo authorizer", func(ctx context.Context) error { return a(ctx, req) })
+	abandoned, err := callback.DecideAbandoned(ctx, s.cfg.log, "usdo authorizer", func(ctx context.Context) error { return a(ctx, req) })
 	var code AbortCode
 	if err != nil {
 		code = refusal(err)
 	}
 	s.emit(Event{Kind: EventDecided, ID: req.ID, Op: req.Op, Client: k.client, Session: k.id, Index: index, SubIndex: sub, Code: code, Err: err})
-	return code
+	return code, abandoned
 }
 
 func (s *Server) respond(to canopen.NodeID, m Message) []reply {
@@ -494,6 +652,9 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 		if _, ok := s.sessions[k]; ok {
 			s.st.restarts.Add(1)
 			s.drop(k)
+		} else if _, ok := s.inflight[k]; ok {
+			s.st.restarts.Add(1)
+			delete(s.inflight, k) // its result is dropped
 		}
 		s.cur = transfer{id: transferIDs.Add(1), op: OpDownload, index: m.Index, sub: m.SubIndex}
 		if m.Cmd == CmdUpload {
@@ -505,6 +666,7 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 	case CmdUploadSegment:
 		return s.uploadSegment(k, m)
 	case CmdAbort:
+		delete(s.inflight, k) // the result of an access still running is dropped
 		if _, ok := s.sessions[k]; ok {
 			s.st.abortsReceived.Add(1)
 			s.drop(k)
@@ -523,6 +685,9 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 	obj := Message{Session: m.Session, Index: m.Index, SubIndex: m.SubIndex}
 	switch m.Cmd {
 	case CmdUpload:
+		if r, ok := s.offload(k, refuse, m.Dest, TransferExpedited, m.Index, m.SubIndex, nil, func() []reply { return s.initiate(k, m) }); ok {
+			return r
+		}
 		if code := s.decide(k, m.Dest, TransferExpedited, m.Index, m.SubIndex, nil); code != 0 {
 			return refuse(code)
 		}
@@ -551,6 +716,9 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 	case CmdDownloadExpedited:
 		if code := s.checkDownload(k, m, len(m.Data)); code != 0 {
 			return refuse(code)
+		}
+		if r, ok := s.offload(k, refuse, m.Dest, TransferExpedited, m.Index, m.SubIndex, m.Data, func() []reply { return s.initiate(k, m) }); ok {
+			return r
 		}
 		if code := s.decide(k, m.Dest, TransferExpedited, m.Index, m.SubIndex, m.Data); code != 0 {
 			return refuse(code)
@@ -602,6 +770,9 @@ func (s *Server) dataType(index uint16, sub uint8) uint8 {
 // object exists and is writable, the data type matches, and no other
 // transfer writes it.
 func (s *Server) checkDownload(k sessKey, m Message, size int) AbortCode {
+	if s.pre != nil {
+		return 0 // checked when the request arrived
+	}
 	v, err := s.d.Variable(m.Index, m.SubIndex)
 	if err != nil {
 		return codeOf(err)
@@ -675,6 +846,16 @@ func (s *Server) segment(k sessKey, m Message) []reply {
 	if bulk {
 		xfer = TransferBulk
 	}
+	refuse := func(code AbortCode) []reply { return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, code)} }
+	if r, ok := s.offload(k, refuse, ss.dest, xfer, ss.index, ss.sub, ss.buf, func() []reply { return s.written(k, m, ss, xfer, bulk) }); ok {
+		return r
+	}
+	return s.written(k, m, ss, xfer, bulk)
+}
+
+// written completes a segmented or bulk download whose data is complete:
+// the decision, the write and the confirmation.
+func (s *Server) written(k sessKey, m Message, ss *session, xfer TransferType, bulk bool) []reply {
 	if code := s.decide(k, ss.dest, xfer, ss.index, ss.sub, ss.buf); code != 0 {
 		return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, code)}
 	}

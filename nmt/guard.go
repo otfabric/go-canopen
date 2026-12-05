@@ -5,6 +5,7 @@ package nmt
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -62,6 +63,9 @@ type GuardEvent struct {
 	Node  canopen.NodeID
 	State canopen.NMTState // the node's state after the event (Unknown after a GuardMaster timeout)
 	Time  time.Time
+	// LostBefore is the number of events the handler did not get before
+	// this one: dropped from a full queue ([WithEventQueue]).
+	LostBefore uint64
 }
 
 // GuardStats counts what a [GuardMaster] or a [GuardResponder] did.
@@ -72,6 +76,12 @@ type GuardStats struct {
 	ToggleErrors uint64 `json:"toggleErrors"` // responses with a wrong toggle bit (master)
 	Timeouts     uint64 `json:"timeouts"`     // GuardTimeout events
 	Errors       uint64 `json:"errors"`       // send failures
+	// EventsDropped counts the events the handler did not get: dropped
+	// from a full queue, or still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handler calls still running when Close
+	// returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // GuardMaster guards nodes with the legacy node guarding protocol (CiA 301
@@ -92,6 +102,7 @@ type GuardMaster struct {
 	mu    sync.Mutex
 	nodes map[canopen.NodeID]*guarded
 	stats GuardStats
+	notes guardNotifier
 }
 
 type guarded struct {
@@ -109,7 +120,9 @@ type guarded struct {
 // NewGuardMaster returns a node guarding master. Options: [WithLogger],
 // [WithGuardHandler].
 func NewGuardMaster(bus canopen.Bus, opts ...Option) *GuardMaster {
-	return &GuardMaster{bus: bus, cfg: newConfig(opts), wake: make(chan struct{}, 1), nodes: map[canopen.NodeID]*guarded{}}
+	g := &GuardMaster{bus: bus, cfg: newConfig(opts), wake: make(chan struct{}, 1), nodes: map[canopen.NodeID]*guarded{}}
+	g.notes = newGuardNotifier(&g.cfg)
+	return g
 }
 
 // Guard starts (or reconfigures) guarding a node: the first request is
@@ -154,7 +167,7 @@ func (g *GuardMaster) State(node canopen.NodeID) canopen.NMTState {
 // Start subscribes to the responses and starts guarding.
 func (g *GuardMaster) Start() error {
 	return g.lc.Start(func(context.Context) (func(context.Context), error) {
-		sub, err := g.bus.Subscribe(errorControlFilter())
+		sub, err := g.bus.Subscribe(errorControlFilter(), canbus.WithOverflow(canbus.DropOldest))
 		if err != nil {
 			return nil, fmt.Errorf("nmt: subscribe: %w", err)
 		}
@@ -301,19 +314,37 @@ func (g *GuardMaster) receive(f *canbus.Frame, now time.Time) []GuardEvent {
 	return evs
 }
 
-func (g *GuardMaster) emit(evs []GuardEvent) { emitGuard(g.cfg, evs) }
+func (g *GuardMaster) emit(evs []GuardEvent) { g.notes.emitAll(evs) }
 
-func emitGuard(cfg config, evs []GuardEvent) {
+// guardNotifier logs the guarding events and hands them to the handler.
+type guardNotifier struct {
+	log *slog.Logger
+	*notifier[GuardEvent]
+}
+
+func newGuardNotifier(cfg *config) guardNotifier {
+	return guardNotifier{cfg.log, newNotifier(cfg, "guard handler", cfg.onGuard, func(e GuardEvent, lost uint64) GuardEvent {
+		e.LostBefore = lost
+		return e
+	})}
+}
+
+func (n guardNotifier) emitAll(evs []GuardEvent) {
 	for _, e := range evs {
 		if e.Kind == GuardTimeout || e.Kind == GuardToggleError {
-			cfg.log.Warn("node guarding", "kind", e.Kind.String(), "node", int(e.Node))
+			n.log.Warn("node guarding", "kind", e.Kind.String(), "node", int(e.Node))
 		} else {
-			cfg.log.Debug("node guarding", "kind", e.Kind.String(), "node", int(e.Node), "state", e.State.String())
+			n.log.Debug("node guarding", "kind", e.Kind.String(), "node", int(e.Node), "state", e.State.String())
 		}
-		if h := cfg.onGuard; h != nil {
-			callback.Do(cfg.log, "guard handler", func() { h(e) })
-		}
+		n.emit(e)
 	}
+}
+
+// guardStats adds the queue's counters to st.
+func (n guardNotifier) guardStats(st GuardStats) GuardStats {
+	q := n.stats()
+	st.EventsDropped, st.HandlerAbandoned = q.Dropped+q.Discarded, q.Abandoned
+	return st
 }
 
 // Close stops guarding and waits for the goroutine. It is safe to call
@@ -321,14 +352,16 @@ func emitGuard(cfg config, evs []GuardEvent) {
 // handler it does not wait for the goroutine that handler runs on.
 func (g *GuardMaster) Close() error {
 	g.lc.Close()
+	g.notes.close()
 	return nil
 }
 
 // Stats returns the counters.
 func (g *GuardMaster) Stats() GuardStats {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.stats
+	st := g.stats
+	g.mu.Unlock()
+	return g.notes.guardStats(st)
 }
 
 // GuardResponder answers the node guarding requests of an NMT master for
@@ -364,6 +397,8 @@ type GuardResponder struct {
 	lost      bool
 	deadline  time.Time
 	stats     GuardStats
+	notes     guardNotifier
+	stateSlot callback.Slot
 }
 
 // NewGuardResponder returns the node guarding responder of a node.
@@ -377,6 +412,7 @@ func NewGuardResponder(bus canopen.Bus, node canopen.NodeID, state func() canope
 		return nil, fmt.Errorf("nmt: guard responder needs a state source")
 	}
 	r := &GuardResponder{bus: bus, cfg: newConfig(opts), state: state, node: node, wake: make(chan struct{}, 1)}
+	r.notes = newGuardNotifier(&r.cfg)
 	if err := r.cfg.slaveOnly(); err != nil {
 		return nil, err
 	}
@@ -441,7 +477,7 @@ func (r *GuardResponder) Start() error {
 	return r.lc.Start(func(context.Context) (func(context.Context), error) {
 		sub, err := r.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{{
 			ID: canopen.FuncHeartbeat, Mask: 0x780, Format: canbus.FormatStandard, Remote: canbus.RemoteOnly,
-		}}}))
+		}}}), canbus.WithOverflow(canbus.DropOldest))
 		if err != nil {
 			return nil, fmt.Errorf("nmt: subscribe: %w", err)
 		}
@@ -483,15 +519,15 @@ func (r *GuardResponder) run(ctx context.Context, sub *canbus.Subscription) {
 			return
 		case <-r.wake:
 		case <-timer.C:
-			emitGuard(r.cfg, r.checkLife(time.Now()))
+			r.notes.emitAll(r.checkLife(ctx, time.Now()))
 		case f := <-sub.Frames():
 			r.answer(ctx, &f)
 		}
 	}
 }
 
-func (r *GuardResponder) checkLife(now time.Time) []GuardEvent {
-	st := stateOf(r.cfg.log, r.state)
+func (r *GuardResponder) checkLife(ctx context.Context, now time.Time) []GuardEvent {
+	st := stateOf(ctx, &r.stateSlot, &r.cfg, r.state)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.armed || r.lost || r.lifeTimeLocked() == 0 || now.Before(r.deadline) {
@@ -511,7 +547,7 @@ func (r *GuardResponder) answer(ctx context.Context, f *canbus.Frame) {
 	}
 	// The state source is the application's: it is called without the
 	// lock.
-	st := stateOf(r.cfg.log, r.state)
+	st := stateOf(ctx, &r.stateSlot, &r.cfg, r.state)
 	r.mu.Lock()
 	now := time.Now()
 	var evs []GuardEvent
@@ -522,13 +558,13 @@ func (r *GuardResponder) answer(ctx context.Context, f *canbus.Frame) {
 	r.armed, r.deadline = true, now.Add(r.lifeTimeLocked())
 	if st == canopen.StateInitialising || st == canopen.StateUnknown {
 		r.mu.Unlock()
-		emitGuard(r.cfg, evs)
+		r.notes.emitAll(evs)
 		return
 	}
 	toggle := r.toggle
 	r.toggle = !r.toggle
 	r.mu.Unlock()
-	emitGuard(r.cfg, evs)
+	r.notes.emitAll(evs)
 	resp := ErrorControlFrame(node, st, toggle)
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	err := r.bus.Send(sctx, &resp)
@@ -550,12 +586,14 @@ func (r *GuardResponder) answer(ctx context.Context, f *canbus.Frame) {
 // handler it does not wait for the goroutine that handler runs on.
 func (r *GuardResponder) Close() error {
 	r.lc.Close()
+	r.notes.close()
 	return nil
 }
 
 // Stats returns the counters.
 func (r *GuardResponder) Stats() GuardStats {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.stats
+	st := r.stats
+	r.mu.Unlock()
+	return r.notes.guardStats(st)
 }

@@ -630,7 +630,7 @@ A network boot-up ([Master.BootNetwork](#func-master-bootnetwork), or the automa
 func (m *Master) Close() error
 ```
 
-Close stops the services, the boot procedures in progress, the remote PDO listeners and the SDO clients, and waits for them. Queued events are delivered before it returns. Operations in progress end with [canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed), and operations started afterwards fail with it. Close is safe to call more than once and from several goroutines: every call returns only when the master has stopped. Called from the event handler, or from a handler of one of the master's services, it does not wait for the goroutine that handler runs on.
+Close stops the services, the boot procedures in progress, the remote PDO listeners and the SDO clients, and waits for them. Queued events are delivered before it returns, within one second: then the events still queued are discarded (Stats.EventsDropped) and a handler still running is abandoned (Stats.HandlerAbandoned). Operations in progress end with [canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed), and operations started afterwards fail with it. Close is safe to call more than once and from several goroutines: every call returns only when the master has stopped. Called from the event handler, or from a handler of one of the master's services, it does not wait for the goroutine that handler runs on.
 
 #### func (Master) Configure
 
@@ -1015,7 +1015,7 @@ WithDictionary makes the master a CANopen device of its own, built from d with p
 func WithEventHandler(h func(Event)) Option
 ```
 
-WithEventHandler sets the function every [Event](#type-event) is delivered to. Events are delivered one at a time, in the order they occurred, on a goroutine of the master's own: the handler may call the master (SDO transfers, NMT commands). It may call [Master.Close](#func-master-close), which then does not wait for the goroutine the handler runs on: the events still queued are delivered after the handler returns. A handler that does not return normally is logged with its stack, and the next event is delivered. A slow handler delays later events, never the services. Events driven by bus frames (EventBootUp, EventStateChange, EventEMCY) wait in a bounded queue ([WithEventQueue](#func-witheventqueue)): when it is full the oldest of them is dropped and counted in [Stats](#type-stats).EventsDropped. The results of the master's own processes (boot, network boot, LSS) and the supervision events (heartbeat and guarding loss and resumption, node error) wait in a queue of their own of the same size. A node's supervision events are coalesced there: one that arrives while an earlier one of the same node and kind (heartbeat, guarding, node error) still waits replaces it, so the handler gets the latest, and the replaced one is counted in EventsDropped; when that queue is full its oldest event is dropped and counted too.
+WithEventHandler sets the function every [Event](#type-event) is delivered to. Events are delivered one at a time, in the order they occurred, on a goroutine of the master's own: the handler may call the master (SDO transfers, NMT commands). It may call [Master.Close](#func-master-close), which then does not wait for the goroutine the handler runs on: the events still queued are delivered after the handler returns. Close on another goroutine waits for the handler at most one second (see there). A handler that does not return normally is logged with its stack, and the next event is delivered. A slow handler delays later events, never the services. Events driven by bus frames (EventBootUp, EventStateChange, EventEMCY) wait in a bounded queue ([WithEventQueue](#func-witheventqueue)): when it is full the oldest of them is dropped and counted in [Stats](#type-stats).EventsDropped. The results of the master's own processes (boot, network boot, LSS) and the supervision events (heartbeat and guarding loss and resumption, node error) wait in a queue of their own of the same size. A node's supervision events are coalesced there: one that arrives while an earlier one of the same node and kind (heartbeat, guarding, node error) still waits replaces it, so the handler gets the latest, and the replaced one is counted in EventsDropped; when that queue is full its oldest event is dropped and counted too.
 
 #### func WithEventQueue
 
@@ -1142,6 +1142,9 @@ type Stats struct {
 	// events replaced by a later one of the same node and kind
 	// ([WithEventHandler]).
 	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts event handlers still running when Close
+	// returned ([Master.Close]).
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 

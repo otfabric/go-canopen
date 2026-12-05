@@ -90,6 +90,18 @@ const (
 
 Values of mapping sub-index 00h that mark a multiplexed PDO (CiA 301).
 
+```go
+const DefaultClockTimeout = 10 * time.Millisecond
+```
+
+DefaultClockTimeout is how long a PDO waits at most for the clock of [WithClock](#func-withclock); past it, the system clock's time is used.
+
+```go
+const DefaultEventQueue = 64
+```
+
+DefaultEventQueue is how many events wait at most for the handlers of an [RPDO](#type-rpdo) ([WithEventQueue](#func-witheventqueue)).
+
 ## Variables
 
 ```go
@@ -422,6 +434,10 @@ type ErrorEvent struct {
 	Active bool
 	// Err describes the error.
 	Err error
+	// LostBefore counts the error events of this RPDO dropped before this
+	// one because the handler did not take them in time (the queue of
+	// [WithEventQueue] was full): the handler has missed state changes.
+	LostBefore uint64
 }
 ```
 
@@ -445,7 +461,7 @@ Listener receives a remote node's PDO and delivers its decoded values: a master'
 func NewListener(bus canopen.Bus, cob canopen.COBID, dec *Decoder, handler func(f *canbus.Frame, values []Value), opts ...Option) *Listener
 ```
 
-NewListener returns a listener for PDOs on a COB-ID. The handler is called from the listener goroutine with each received frame and its decoded values, one call at a time; it must not block for long, may call the listener's methods and may call [Listener.Close](#func-listener-close). A handler that does not return normally is logged with its stack, and the listener goes on. Of the options only [WithLogger](#func-withlogger) applies.
+NewListener returns a listener for PDOs on a COB-ID. The handler is called with each received frame and its decoded values, in order, one call at a time, on a goroutine of its own: the listener does not wait for it. At most [WithEventQueue](#func-witheventqueue) PDOs wait for it; when the queue is full the oldest is dropped and counted (ListenerStats.EventsDropped). The frame's LostBefore counts the PDOs lost before it: dropped by the transport, the subscription or the queue. The handler may call the listener's methods and [Listener.Close](#func-listener-close). A handler that does not return normally is logged with its stack, and the listener goes on. Of the options only [WithLogger](#func-withlogger) and [WithEventQueue](#func-witheventqueue) apply.
 
 #### func (Listener) Close
 
@@ -453,7 +469,7 @@ NewListener returns a listener for PDOs on a COB-ID. The handler is called from 
 func (l *Listener) Close() error
 ```
 
-Close stops the listener and waits for its goroutine. It is safe to call more than once and from several goroutines: every call returns only when the goroutine has ended. Called from the listener's handler it does not wait for that goroutine, which ends when the handler returns.
+Close stops the listener and waits for its goroutine. It is safe to call more than once and from several goroutines, and from the handler. It waits at most one second for the queued PDOs to be delivered, then discards them and abandons a handler still running (both counted).
 
 #### func (Listener) Request
 
@@ -485,6 +501,14 @@ Stats returns a snapshot of the counters.
 type ListenerStats struct {
 	Received uint64 `json:"received"` // PDOs decoded and delivered
 	Errors   uint64 `json:"errors"`   // PDOs that could not be decoded (too short)
+	// Lost counts PDOs the transport or the subscription dropped before
+	// the listener received them (canbus.Frame.LostBefore).
+	Lost uint64 `json:"lost"`
+	// EventsDropped counts decoded PDOs the handler did not get: dropped
+	// because its queue was full, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers still running when Close returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -552,7 +576,7 @@ Option configures a PDO service.
 func WithClock(now func() time.Time) Option
 ```
 
-WithClock sets the clock the SYNC window (0x1007) is measured with (default time.Now). It exists for tests; inhibit and event timers use the system clock.
+WithClock sets the clock the SYNC window (0x1007) is measured with (default time.Now). It exists for tests; inhibit and event timers use the system clock. The clock is called on a goroutine of its own, with no lock held, and waited for at most DefaultClockTimeout; past it, or while a call that took too long still runs, the system clock's time is used and counted (RPDOStats.ClockTimeouts, TPDOStats.ClockTimeouts).
 
 #### func WithErrorHandler
 
@@ -560,7 +584,15 @@ WithClock sets the clock the SYNC window (0x1007) is measured with (default time
 func WithErrorHandler(f func(ErrorEvent)) Option
 ```
 
-WithErrorHandler sets the function an [RPDO](#type-rpdo) reports receive errors to. It is called from the service goroutine, one call at a time, and must not block for long: no PDO is received while it runs. It may call the RPDO's methods, and [RPDO.Close](#func-rpdo-close), which then does not wait for that goroutine. A handler that does not return normally is logged with its stack, and the service goes on.
+WithErrorHandler sets the function an [RPDO](#type-rpdo) reports receive errors to. It is called in order, one call at a time, on a goroutine of the RPDO's own, never on the goroutine receiving the PDOs, which goes on while it runs: the events wait in a bounded queue ([WithEventQueue](#func-witheventqueue); an event lost on the way is counted and announced with the next one, ErrorEvent.LostBefore). It may call the RPDO's methods, and [RPDO.Close](#func-rpdo-close). Close waits at most one second for the queued events; past it a handler still running is left running and counted (RPDOStats.HandlerAbandoned). A handler that does not return normally is logged with its stack, and the next event is delivered.
+
+#### func WithEventQueue
+
+```go
+func WithEventQueue(n int) Option
+```
+
+WithEventQueue sets how many events wait at most for the handlers of an [RPDO](#type-rpdo), and PDOs for the handler of a [Listener](#type-listener) (default DefaultEventQueue; a value below 1 is 1). An event that finds the queue full replaces the oldest waiting one, which is counted and announced with the next event.
 
 #### func WithFD
 
@@ -578,13 +610,21 @@ func WithLogger(l *slog.Logger) Option
 
 WithLogger sets the logger (default: discard).
 
+#### func WithReceiveEventHandler
+
+```go
+func WithReceiveEventHandler(f func(ReceiveEvent)) Option
+```
+
+WithReceiveEventHandler is [WithReceiveHandler](#func-withreceivehandler) with the number of PDOs lost before each one (ReceiveEvent.LostBefore).
+
 #### func WithReceiveHandler
 
 ```go
 func WithReceiveHandler(f func(data []byte)) Option
 ```
 
-WithReceiveHandler sets a function an [RPDO](#type-rpdo) calls after it has written the data of a received PDO to the dictionary (for synchronous types, on the SYNC that applies it), with the PDO data. It is called from the goroutine that wrote the dictionary: the service goroutine, or the caller of [RPDO.OnSync](#func-rpdo-onsync). The same rules as for [WithErrorHandler](#func-witherrorhandler) apply; the data is the handler's own copy.
+WithReceiveHandler sets a function an [RPDO](#type-rpdo) calls after it has written the data of a received PDO to the dictionary (for synchronous types, on the SYNC that applies it), with the PDO data. The same rules as for [WithErrorHandler](#func-witherrorhandler) apply: it runs on a goroutine of the RPDO's own, after the write, and the data is the handler's own copy. A gap is not visible to it: [WithReceiveEventHandler](#func-withreceiveeventhandler) reports one.
 
 ### type RPDO
 
@@ -600,6 +640,13 @@ type RPDO struct {
 	// end of the synchronous window of the last SYNC; zero: none
 	// the writes of a received PDO
 	// their errors (while acc is reserved)
+
+	// The hand-over to the goroutine that writes the dictionary: the
+	// latest PDO to write (nil: none) and its mapping.
+
+	// PDOs lost: dropped, coalesced, busy
+
+	// the error handler is the library's: called inline
 
 }
 ```
@@ -626,7 +673,7 @@ NewRPDO returns RPDO n (1..512) of a device with the dictionary d. It installs t
 func (r *RPDO) Close() error
 ```
 
-Close disables the RPDO, stops the service and waits for its goroutine: a buffered synchronous PDO is dropped, and nothing is written to the dictionary after it. It is safe to call more than once and from several goroutines; called from a handler of the RPDO on its service goroutine it does not wait for that goroutine, which ends when the handler returns.
+Close disables the RPDO, stops the service and waits for its goroutines: a buffered synchronous PDO is dropped, and nothing is written to the dictionary after it (a write hook still running is abandoned: it goes on on its own goroutine, the dictionary refuses its writes, and it is counted in RPDOStats.HandlerAbandoned). It then waits at most one second for the queued events of the handlers. It is safe to call more than once and from several goroutines, and from a hook or handler of the RPDO, which it then does not wait for.
 
 #### func (RPDO) Config
 
@@ -650,7 +697,7 @@ Number returns the RPDO number.
 func (r *RPDO) OnSync(counter uint8)
 ```
 
-OnSync applies a buffered synchronous PDO, from the calling goroutine, and opens the synchronous window the dictionary's 0x1007 defines.
+OnSync applies a buffered synchronous PDO, from the calling goroutine, and opens the synchronous window the dictionary's 0x1007 defines. A SYNC consumer serving several PDOs uses [RPDO.QueueSync](#func-rpdo-queuesync) instead.
 
 #### func (RPDO) OnSyncWindow
 
@@ -659,6 +706,14 @@ func (r *RPDO) OnSyncWindow(_ uint8, windowEnd time.Time)
 ```
 
 OnSyncWindow processes a SYNC as [RPDO.OnSync](#func-rpdo-onsync) does, with the end of its synchronous window given (a syncobj.Event's WindowEnd; the zero time: no window). Synchronous PDOs received after windowEnd are discarded until the next SYNC.
+
+#### func (RPDO) QueueSync
+
+```go
+func (r *RPDO) QueueSync(_ uint8, windowEnd time.Time)
+```
+
+QueueSync processes a SYNC as [RPDO.OnSyncWindow](#func-rpdo-onsyncwindow) does, but never runs the application's code on the caller (a SYNC consumer serving every PDO of a node): when the mapped objects have a write hook or watcher of the application, the buffered PDO is written to the dictionary on the RPDO's own goroutine, so that a slow hook delays this RPDO only; otherwise it is written at once. A PDO still waiting to be written when the next one is handed over is replaced and counted (RPDOStats.Coalesced).
 
 #### func (RPDO) SetEnabled
 
@@ -674,7 +729,7 @@ SetEnabled enables (NMT operational) or disables the RPDO. Disabling drops a buf
 func (r *RPDO) Start() error
 ```
 
-Start subscribes to the COB-ID and starts the service goroutine.
+Start subscribes to the COB-ID and starts the service goroutines.
 
 #### func (RPDO) Stats
 
@@ -704,10 +759,48 @@ type RPDOStats struct {
 	// previous PDO, which then delivered this PDO by calling the RPDO's
 	// SYNC processing, for one).
 	Busy uint64 `json:"busy"`
+	// Dropped counts frames lost before the RPDO received them, as the bus
+	// reports them with the next frame (canbus.Frame.LostBefore): the
+	// subscription's full queue (the oldest frames are dropped) and the
+	// transport's drops, which may include frames of other identifiers.
+	Dropped uint64 `json:"dropped"`
+	// Coalesced counts PDOs not written because a newer one arrived (or a
+	// newer SYNC applied one) while the RPDO's writes were still busy with
+	// an earlier one: the dictionary gets the latest.
+	Coalesced uint64 `json:"coalesced"`
+	// EventsDropped counts receive and error events dropped from the
+	// handlers' queue ([WithEventQueue]).
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers still running when Close stopped
+	// waiting for them, and write hooks Close abandoned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	// ClockTimeouts counts the calls of the clock of [WithClock] that took
+	// too long or were not made because one still ran.
+	ClockTimeouts uint64 `json:"clockTimeouts"`
 }
 ```
 
 RPDOStats counts what an [RPDO](#type-rpdo) did.
+
+### type ReceiveEvent
+
+```go
+type ReceiveEvent struct {
+	// PDO is the RPDO number.
+	PDO int
+	// Data is the PDO data; the handler's own.
+	Data []byte
+	// LostBefore counts the PDOs of this RPDO lost since the previous
+	// event: dropped by the bus subscription (RPDOStats.Dropped), replaced
+	// by a newer one before they were written (RPDOStats.Coalesced), not
+	// written because another access was in progress (RPDOStats.Busy), or
+	// dropped from the handler's queue (RPDOStats.EventsDropped). Zero
+	// means no gap.
+	LostBefore uint64
+}
+```
+
+ReceiveEvent is a PDO an [RPDO](#type-rpdo) has written to the dictionary ([WithReceiveEventHandler](#func-withreceiveeventhandler)).
 
 ### type SDO
 
@@ -774,7 +867,7 @@ TPDO is a transmit PDO of a device: it reads its parameters from the communicati
 
 Synchronous transmissions (types 0..240) are made only within the synchronous window after the SYNC (object 0x1007, µs, of the dictionary; 0 or absent: no window): a PDO sampled at the SYNC but not sent before the window closes is discarded and counted in [TPDOStats.WindowMissed](#func-tpdostats-windowmissed), as CiA 301 and CANopenNode (which clears the pending synchronous TPDOs when the window passes, CO\_SYNC.c/CANopen.c) do. The send is bounded by the window: a bus that cannot take the frame in time drops it.
 
-Remote requests are answered unless COB-ID bit 30 is set or the PDO is a CANopen FD PDO ([WithFD](#func-withfd): CAN FD has no remote frames). The TPDO transmits only while enabled ([TPDO.SetEnabled](#func-tpdo-setenabled): NMT operational) and active ([Config.Active](#func-config-active)). Mapped objects are read with remote reads, so read hooks may supply values. SYNC reaches the TPDO through [TPDO.OnSync](#func-tpdo-onsync), which the node wires to its SYNC consumer.
+Remote requests are answered unless COB-ID bit 30 is set or the PDO is a CANopen FD PDO ([WithFD](#func-withfd): CAN FD has no remote frames). The TPDO transmits only while enabled ([TPDO.SetEnabled](#func-tpdo-setenabled): NMT operational) and active ([Config.Active](#func-config-active)). Mapped objects are read with remote reads, so read hooks may supply values. SYNC reaches the TPDO through [TPDO.QueueSync](#func-tpdo-queuesync), which the node wires to its SYNC consumer (the read hooks then run on the TPDO's goroutine), or [TPDO.OnSync](#func-tpdo-onsync) (on the caller's).
 
 #### func NewTPDO
 
@@ -814,7 +907,7 @@ Number returns the TPDO number.
 func (t *TPDO) OnSync(counter uint8)
 ```
 
-OnSync processes a SYNC with its counter (0 for a SYNC without one), received now. It sends the TPDO from the calling goroutine when it is due, within the synchronous window the dictionary's 0x1007 defines.
+OnSync processes a SYNC with its counter (0 for a SYNC without one), received now. It sends the TPDO from the calling goroutine when it is due, within the synchronous window the dictionary's 0x1007 defines: the read hooks of the mapped objects run before it returns. A SYNC consumer serving several PDOs uses [TPDO.QueueSync](#func-tpdo-queuesync) instead.
 
 #### func (TPDO) OnSyncWindow
 
@@ -823,6 +916,14 @@ func (t *TPDO) OnSyncWindow(counter uint8, windowEnd time.Time)
 ```
 
 OnSyncWindow processes a SYNC as [TPDO.OnSync](#func-tpdo-onsync) does, with the end of its synchronous window given (a syncobj.Event's WindowEnd; the zero time: no window). A synchronous transmission not made before windowEnd is discarded and counted in [TPDOStats.WindowMissed](#func-tpdostats-windowmissed).
+
+#### func (TPDO) QueueSync
+
+```go
+func (t *TPDO) QueueSync(counter uint8, windowEnd time.Time)
+```
+
+QueueSync processes a SYNC (its counter and the end of its synchronous window, as [TPDO.OnSyncWindow](#func-tpdo-onsyncwindow) takes them) but never runs the application's code on the caller (a SYNC consumer serving every PDO of a node): when a mapped object has a read hook of the application, the SYNC is handed to the TPDO's own goroutine, so that a slow hook delays this TPDO only; otherwise it is processed at once. A SYNC still waiting when the next one arrives is replaced and counted (TPDOStats.SyncsDropped).
 
 #### func (TPDO) SetEnabled
 
@@ -884,6 +985,12 @@ type TPDOStats struct {
 	// PDO. A SYNC that finds it in progress counts in WindowMissed, and
 	// Transmit fails with canopen.ErrBusy.
 	Busy uint64 `json:"busy"`
+	// SyncsDropped counts SYNCs handed over with [TPDO.QueueSync] that
+	// were replaced by a newer one before the TPDO processed them.
+	SyncsDropped uint64 `json:"syncsDropped"`
+	// ClockTimeouts counts the calls of the clock of [WithClock] that took
+	// too long or were not made because one still ran.
+	ClockTimeouts uint64 `json:"clockTimeouts"`
 }
 ```
 

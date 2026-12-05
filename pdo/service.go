@@ -14,6 +14,7 @@ import (
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/goid"
+	"github.com/otfabric/go-canopen/internal/odcode"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -50,6 +51,17 @@ type base struct {
 	wantSub func() bool
 	// onValue is called, without mu, when another object changes.
 	onValue func(v *od.Variable)
+
+	// subOpts are the options of the subscription.
+	subOpts []canbus.SubscribeOption
+	// aux, when set, is a second goroutine of the service (an RPDO's
+	// writes), started with the service goroutine.
+	aux   func()
+	auxWG sync.WaitGroup
+	auxID atomic.Uint64
+	// closeQueues closes the service's event queues (after its
+	// goroutines ended).
+	closeQueues func()
 
 	wake    chan struct{}
 	ctx     context.Context
@@ -118,7 +130,7 @@ func (b *base) resubLocked() {
 	if !want.on {
 		return
 	}
-	s, err := b.bus.Subscribe(canbus.WithFilters(filter(want.cob, b.remote)))
+	s, err := b.bus.Subscribe(append([]canbus.SubscribeOption{canbus.WithFilters(filter(want.cob, b.remote))}, b.subOpts...)...)
 	if err != nil {
 		b.log.Error("subscribe", "cob-id", want, "err", err)
 		return
@@ -156,6 +168,12 @@ func (b *base) start(loop func()) error {
 		b.run.Store(goid.ID())
 		loop()
 	})
+	if b.aux != nil {
+		b.auxWG.Go(func() {
+			b.auxID.Store(goid.ID())
+			b.aux()
+		})
+	}
 	return nil
 }
 
@@ -175,10 +193,13 @@ func (b *base) watch(v *od.Variable, _ []byte) {
 	b.poke()
 }
 
-// close disables the service, stops the goroutine and waits for it, on
-// every call; called on the service goroutine (a handler that closes its
-// own PDO) it does not wait for that goroutine, which ends when the
-// handler returns. A closed service sends and applies nothing more.
+// close disables the service, stops the goroutines and waits for them, on
+// every call; called on a service goroutine (a hook that closes its own
+// PDO) it does not wait for that goroutine. A hook of the application
+// that runs when close is called is abandoned (it goes on on its own
+// goroutine, and the dictionary refuses its writes), so the wait is
+// short. A closed service sends and applies nothing more. Then the event
+// queues are closed: they drain within their bound.
 func (b *base) close() error {
 	b.mu.Lock()
 	if !b.closed {
@@ -200,8 +221,15 @@ func (b *base) close() error {
 	} else {
 		b.mu.Unlock()
 	}
-	if id := goid.ID(); id == 0 || b.run.Load() != id {
+	id := goid.ID()
+	if id == 0 || b.run.Load() != id {
 		b.wg.Wait()
+	}
+	if id == 0 || b.auxID.Load() != id {
+		b.auxWG.Wait()
+	}
+	if b.closeQueues != nil {
+		b.closeQueues()
 	}
 	return nil
 }
@@ -270,6 +298,18 @@ func (b *base) wait(t *time.Timer, at time.Time) (f canbus.Frame, got, stop bool
 		}
 	}
 	return f, false, false
+}
+
+// runsApp reports whether accessing the mapped objects of m (reading:
+// read) runs the application's code: a hook or, for a write, a watcher
+// (odcode.Runs).
+func (b *base) runsApp(m Mapping, read bool) bool {
+	for _, e := range m {
+		if (read || !e.IsDummy()) && odcode.Runs(b.d, e.Index, e.SubIndex, !read) {
+			return true
+		}
+	}
+	return false
 }
 
 // send transmits a data frame on the COB-ID.

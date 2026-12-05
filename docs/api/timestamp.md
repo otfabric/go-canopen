@@ -12,9 +12,21 @@ A [TimeOfDay](#type-timeofday) is milliseconds after midnight (28 bits) and days
 
 A [Producer](#type-producer) sends TIME messages on the COB-ID TIME (0x1012; with a dictionary only while bit 30 "produce" is set), on request or every period. A [Consumer](#type-consumer) receives them (with a dictionary only while bit 31 "consume" is set) and reports the time to a handler.
 
-Long-running services have Start, which subscribes before it returns, and Close, which stops them and waits for their goroutine; Close is safe to call more than once and from several goroutines, and after it the services send nothing ([canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed)). Callbacks run on the service's goroutine, one call at a time, and must not block for long. A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that does not return normally is logged with its stack ("callback did not return normally"), and the service goes on.
+Long-running services have Start, which subscribes before it returns, and Close, which stops them and waits for their goroutine; Close is safe to call more than once and from several goroutines, and after it the services send nothing ([canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed)). The application's handlers run on a delivery goroutine of the service, one call at a time, in order, never on the goroutine that receives frames: events wait in a bounded queue ([WithEventQueue](#func-witheventqueue)) that drops its oldest event when full and counts it (EventsDropped, LostBefore). Close waits at most one second for the queued events and abandons a handler still running (HandlerAbandoned). A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that does not return normally is logged with its stack ("callback did not return normally"), and the service goes on.
 
 ## Constants
+
+```go
+const DefaultClockTimeout = 10 * time.Millisecond
+```
+
+DefaultClockTimeout is how long a [Producer](#type-producer) waits at most for the clock of [WithClock](#func-withclock).
+
+```go
+const DefaultEventQueue = 16
+```
+
+DefaultEventQueue is how many TIME messages wait at most for the handler of a [Consumer](#type-consumer) ([WithEventQueue](#func-witheventqueue)).
 
 ```go
 const MaxTimeDifference = 0xFFFF*day + day - time.Millisecond
@@ -64,7 +76,9 @@ Frame returns the TIME frame of a time on a COB-ID's identifier.
 
 ```go
 type Consumer struct {
-	// contains filtered or unexported fields
+
+	// the application's handler; nil: none or the library's
+
 }
 ```
 
@@ -84,7 +98,7 @@ NewConsumer returns a TIME consumer. Options: [WithLogger](#func-withlogger), [W
 func (c *Consumer) Close() error
 ```
 
-Close stops the consumer and waits for it. It removes the write hook the consumer installed on the dictionary. It is safe to call more than once and from several goroutines; called from the handler it does not wait for the goroutine the handler runs on.
+Close stops the consumer and waits for it. It removes the write hook the consumer installed on the dictionary, and waits at most one second for the messages queued for the handler. It is safe to call more than once and from several goroutines, and from the handler.
 
 #### func (Consumer) Last
 
@@ -117,6 +131,12 @@ type ConsumerStats struct {
 	Received uint64 `json:"received"`
 	Ignored  uint64 `json:"ignored"` // messages while the consume bit is clear
 	Invalid  uint64 `json:"invalid"` // malformed frames
+	// EventsDropped counts messages the handler did not get: dropped from
+	// its full queue, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers still running when Close stopped
+	// waiting for them.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -132,6 +152,9 @@ type Event struct {
 	// Received is the frame's receive timestamp, or the time it was
 	// processed: Time - Received estimates the local clock's offset.
 	Received time.Time
+	// LostBefore counts the messages received before this one that the
+	// handler did not get (its queue was full; [WithEventQueue]).
+	LostBefore uint64 `json:"lostBefore,omitempty"`
 }
 ```
 
@@ -159,7 +182,7 @@ WithCOBID sets the COB-ID TIME (both services; default 0x100, produced and consu
 func WithClock(clock func() time.Time) Option
 ```
 
-WithClock sets the time source of a [Producer](#type-producer)'s periodic messages (default time.Now). It is called on the producer's goroutine; when it does not return normally, that message is not sent.
+WithClock sets the time source of a [Producer](#type-producer)'s periodic messages (default time.Now). It is called on a goroutine of its own and waited for at most DefaultClockTimeout; when it does not return normally or in time, or while a call that took too long still runs, that message is not sent, and it is counted (ProducerStats.ClockFailures).
 
 #### func WithDictionary
 
@@ -169,13 +192,21 @@ func WithDictionary(d *od.Dictionary) Option
 
 WithDictionary takes the COB-ID TIME from 0x1012 (which must exist) and follows its changes: a [Producer](#type-producer) sends only while bit 30 (produce) is set, a [Consumer](#type-consumer) delivers only while bit 31 (consume) is set. The write hook it installs refuses a new CAN-ID while bit 30 or 31 is set, with [canopen.AbortInvalidValue](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortInvalidValue).
 
+#### func WithEventQueue
+
+```go
+func WithEventQueue(n int) Option
+```
+
+WithEventQueue sets how many messages wait at most for the handler of a [Consumer](#type-consumer) (default DefaultEventQueue; a value below 1 is 1). A message that finds the queue full replaces the oldest waiting one, which is counted (ConsumerStats.EventsDropped) and announced with the next one (Event.LostBefore).
+
 #### func WithHandler
 
 ```go
 func WithHandler(h func(Event)) Option
 ```
 
-WithHandler calls h for every TIME message a [Consumer](#type-consumer) receives, on its goroutine, one call at a time; h must not block for long. It may call the consumer's methods, and [Consumer.Close](#func-consumer-close), which then does not wait for that goroutine. A handler that does not return normally is logged with its stack, and the next message is delivered.
+WithHandler calls h for every TIME message a [Consumer](#type-consumer) receives, in order, one call at a time, on a goroutine of the consumer's own, never on the goroutine receiving the messages (the messages wait in a bounded queue, [WithEventQueue](#func-witheventqueue)). It may call the consumer's methods, and [Consumer.Close](#func-consumer-close), which then returns at once. Close waits at most one second for the queued messages; past it a handler still running is left running and counted (ConsumerStats.HandlerAbandoned). A handler that does not return normally is logged with its stack, and the next message is delivered.
 
 #### func WithLogger
 
@@ -249,6 +280,9 @@ Stats returns the counters.
 type ProducerStats struct {
 	Sent   uint64 `json:"sent"`
 	Errors uint64 `json:"errors"` // send failures
+	// ClockFailures counts periodic messages not sent because the clock
+	// of [WithClock] did not return normally or in time.
+	ClockFailures uint64 `json:"clockFailures"`
 }
 ```
 

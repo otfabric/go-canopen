@@ -21,7 +21,6 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync/atomic"
-	"time"
 
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/goid"
@@ -71,6 +70,9 @@ type fn func()
 
 func (f fn) Call() { f() }
 
+// Func returns f as a Caller.
+func Func(f func()) Caller { return fn(f) }
+
 // Try calls f, the application's code that name names ("state handler",
 // "write hook", ...), on a goroutine of its own and waits for it. It
 // returns nil when f returned normally, else the Failure, which the
@@ -81,7 +83,7 @@ func Try(name string, f func()) *Failure { return TryCall(name, fn(f)) }
 // TryCall is Try for a Caller.
 func TryCall(name string, c Caller) *Failure {
 	done := make(chan *Failure, 1)
-	go run(name, c, goid.ID(), done)
+	go run(name, c, goid.ID(), done, nil)
 	return <-done
 }
 
@@ -98,7 +100,7 @@ func (g *Guard) Call(name string, c Caller) *Failure {
 		ch := make(chan *Failure, 1)
 		done = &ch
 	}
-	go run(name, c, goid.ID(), *done)
+	go run(name, c, goid.ID(), *done, nil)
 	fail := <-*done
 	g.done.Store(done)
 	return fail
@@ -112,8 +114,9 @@ func (g *Guard) Do(log *slog.Logger, name string, c Caller) bool {
 }
 
 // run is the goroutine of a call: it acts for owner while c runs and
-// reports on done how c ended.
-func run(name string, c Caller, owner uint64, done chan<- *Failure) {
+// reports on done how c ended; ended (when not nil) runs before that
+// report.
+func run(name string, c Caller, owner uint64, done chan<- *Failure, ended func()) {
 	var self uint64
 	if owner != 0 {
 		self = goid.ActFor(owner)
@@ -121,6 +124,9 @@ func run(name string, c Caller, owner uint64, done chan<- *Failure) {
 	returned := false
 	defer func() {
 		goid.Done(self)
+		if ended != nil {
+			ended()
+		}
 		if returned {
 			done <- nil
 			return
@@ -133,15 +139,6 @@ func run(name string, c Caller, owner uint64, done chan<- *Failure) {
 	}()
 	c.Call()
 	returned = true
-}
-
-// tryPlain is Try without acting for the caller: for the calls of a log
-// handler, which do not call the library's services, and are made often
-// enough that looking up the goroutine's identifier would cost.
-func tryPlain(f func()) *Failure {
-	done := make(chan *Failure, 1)
-	go run("log handler", fn(f), 0, done)
-	return <-done
 }
 
 // Do is Try for a caller that holds no lock: a call that does not return
@@ -176,81 +173,29 @@ func Inline(name string, f func()) (fail *Failure) {
 // that does not return normally is logged and refuses with an error
 // wrapping [canopen.ErrDecisionFailed]; one that allows after ctx ended
 // refuses with an error wrapping [canopen.ErrLateDecision] and ctx's
+// error. The wait ends with ctx: a decision still running then is
+// abandoned (it goes on on its own goroutine, and its result is ignored)
+// and refuses with an error wrapping [canopen.ErrLateDecision] and ctx's
 // error.
 func Decide(ctx context.Context, log *slog.Logger, name string, decide func(context.Context) error) error {
+	_, err := DecideAbandoned(ctx, log, name, decide)
+	return err
+}
+
+// DecideAbandoned is [Decide] that also reports whether the decision was
+// abandoned (still running when ctx ended).
+func DecideAbandoned(ctx context.Context, log *slog.Logger, name string, decide func(context.Context) error) (abandoned bool, _ error) {
 	err := canopen.ErrDecisionFailed
-	if fail := Try(name, func() { err = decide(ctx) }); fail != nil {
+	fail, r := CallCtx(ctx, 0, name, fn(func() { err = decide(ctx) }), nil)
+	if r == Abandoned {
+		return true, fmt.Errorf("%w: no decision before: %w", canopen.ErrLateDecision, ctx.Err())
+	}
+	if fail != nil {
 		fail.Report(log)
-		return fmt.Errorf("%w: %v", canopen.ErrDecisionFailed, fail)
+		return false, fmt.Errorf("%w: %v", canopen.ErrDecisionFailed, fail)
 	}
 	if err == nil && ctx.Err() != nil {
-		return fmt.Errorf("%w: %w", canopen.ErrLateDecision, ctx.Err())
+		return false, fmt.Errorf("%w: %w", canopen.ErrLateDecision, ctx.Err())
 	}
-	return err
-}
-
-// Logger returns l with its handler guarded: an entry whose handler does
-// not return normally is lost, the failure is reported once more through
-// the handler, and the caller goes on. A nil l stays nil, and so does a
-// logger with [slog.DiscardHandler], the library's default.
-func Logger(l *slog.Logger) *slog.Logger {
-	if l == nil {
-		return nil
-	}
-	h := l.Handler()
-	if _, ok := h.(guard); ok || h == slog.DiscardHandler {
-		return l
-	}
-	return slog.New(guard{h})
-}
-
-// guard is a slog.Handler that stops the calls of h that do not return
-// normally.
-type guard struct{ h slog.Handler }
-
-// Enabled is false when the handler's Enabled does not return normally.
-func (g guard) Enabled(ctx context.Context, level slog.Level) bool {
-	on := false
-	if tryPlain(func() { on = g.h.Enabled(ctx, level) }) != nil {
-		return false
-	}
-	return on
-}
-
-func (g guard) Handle(ctx context.Context, r slog.Record) error {
-	var err error
-	if fail := tryPlain(func() { err = g.h.Handle(ctx, r) }); fail != nil {
-		return g.failed(ctx, fail)
-	}
-	return err
-}
-
-// failed reports a Handle that did not return normally through the
-// handler itself, which may take another entry; when that does not return
-// normally either, the report is dropped.
-func (g guard) failed(ctx context.Context, fail *Failure) error {
-	r := slog.NewRecord(time.Now(), slog.LevelError, msgFailed, 0)
-	r.AddAttrs(slog.String("callback", fail.name), slog.String("value", fmt.Sprint(fail.value)), slog.String("stack", fail.stack))
-	_ = tryPlain(func() { _ = g.h.Handle(ctx, r) })
-	return fail
-}
-
-// WithAttrs keeps the handler as it is when its WithAttrs does not
-// return normally: the attributes are lost.
-func (g guard) WithAttrs(attrs []slog.Attr) slog.Handler {
-	var h slog.Handler
-	if tryPlain(func() { h = g.h.WithAttrs(attrs) }) != nil {
-		return g
-	}
-	return guard{h}
-}
-
-// WithGroup keeps the handler as it is when its WithGroup does not return
-// normally: the group is lost.
-func (g guard) WithGroup(name string) slog.Handler {
-	var h slog.Handler
-	if tryPlain(func() { h = g.h.WithGroup(name) }) != nil {
-		return g
-	}
-	return guard{h}
+	return false, err
 }

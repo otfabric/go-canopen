@@ -18,7 +18,7 @@ CiA 1301 replaces the 8-byte message by a 20-byte one ([FDMessage](#type-fdmessa
 
 [CodeText](#func-codetext) describes the error codes of CiA 301 table 21, and [ErrorRegister](#type-errorregister) names the error register bits.
 
-Long-running services have Start, which subscribes before it returns, and Close, which stops them and waits for their goroutine; Close is safe to call more than once and from several goroutines, and after it the services send nothing ([canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed)). Callbacks run on the service's goroutine, one call at a time, and must not block for long. A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that does not return normally is logged with its stack ("callback did not return normally"), and the service goes on.
+Long-running services have Start, which subscribes before it returns, and Close, which stops them and waits for their goroutine; Close is safe to call more than once and from several goroutines, and after it the services send nothing ([canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed)). The application's handlers run on a delivery goroutine of the service, one call at a time, in order, never on the goroutine that receives frames: events wait in a bounded queue ([WithEventQueue](#func-witheventqueue)) that drops its oldest event when full and counts it (EventsDropped, LostBefore). Close waits at most one second for the queued events and abandons a handler still running (HandlerAbandoned). A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that does not return normally is logged with its stack ("callback did not return normally"), and the service goes on.
 
 ## Constants
 
@@ -65,6 +65,18 @@ const (
 Emergency error codes of CiA 301 (table 21). The low byte of a generic code (xx00) is free for device profiles and manufacturers; [CodeText](#func-codetext) falls back to the class of such codes.
 
 ```go
+const DefaultClockTimeout = 10 * time.Millisecond
+```
+
+DefaultClockTimeout is how long a [Producer](#type-producer) waits for the clock of [WithFDClock](#func-withfdclock).
+
+```go
+const DefaultEventQueue = 256
+```
+
+DefaultEventQueue is how many events wait at most for the handler of a [Consumer](#type-consumer) ([WithEventQueue](#func-witheventqueue)).
+
+```go
 const FDSize = 20
 ```
 
@@ -94,7 +106,9 @@ ParseFDFrame decodes an emergency frame of a CANopen FD network: a CAN FD data f
 
 ```go
 type Consumer struct {
-	// contains filtered or unexported fields
+
+	// frames lost since the last event handed out
+
 }
 ```
 
@@ -147,6 +161,17 @@ type ConsumerStats struct {
 	Received uint64 `json:"received"` // emergency messages delivered
 	Resets   uint64 `json:"resets"`   // of which error resets
 	Invalid  uint64 `json:"invalid"`  // malformed frames
+	// Dropped counts the frames lost before the consumer received them,
+	// as the bus reports them (canbus.Frame.LostBefore): emergency
+	// messages, and possibly frames of other identifiers the transport
+	// dropped.
+	Dropped uint64 `json:"dropped"`
+	// EventsDropped counts the events the handler did not get: dropped
+	// from its full queue, or still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handler calls still running when Close
+	// returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -214,6 +239,14 @@ type Event struct {
 	// classical part. Every event a consumer hands out (to its handler,
 	// from [Consumer.Last]) has an FD message of its own.
 	FD *FDMessage `json:"fd,omitempty"`
+	// LostBefore is the number of emergency messages the handler did not
+	// get before this one: frames lost before the consumer received them
+	// (the bus reports them with the next frame, canbus.Frame.LostBefore:
+	// the subscription's full queue and the transport's drops, which may
+	// include frames of other identifiers; their nodes are unknown), and
+	// events dropped from the handler's full queue ([WithEventQueue]).
+	// [Consumer.Last] returns each node's latest message received.
+	LostBefore uint64 `json:"lostBefore,omitempty"`
 }
 ```
 
@@ -430,6 +463,14 @@ func WithDictionary(d *od.Dictionary) Option
 
 WithDictionary makes a [Producer](#type-producer) use a node's object dictionary: the COB-ID EMCY (0x1014) and the inhibit time (0x1015) are read from it and followed when written, the error register 0x1001 and, when the object exists, the pre-defined error field 0x1003 are kept up to date. The write hooks it installs refuse a new CAN-ID in 0x1014 while the COB-ID is valid, and any value but 0 in 0x1003:0 (writing 0 clears the error history), with [canopen.AbortInvalidValue](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortInvalidValue).
 
+#### func WithEventQueue
+
+```go
+func WithEventQueue(n int) Option
+```
+
+WithEventQueue sets how many events wait at most for the handler of a [Consumer](#type-consumer) (default DefaultEventQueue; a value below 1 is 1). An event that finds the queue full replaces the oldest waiting one, which is counted (ConsumerStats.EventsDropped) and announced with the next event the handler gets (Event.LostBefore).
+
 #### func WithFD
 
 ```go
@@ -444,7 +485,7 @@ WithFD selects CANopen FD (CiA 1301). A [Producer](#type-producer) sends 20-byte
 func WithFDClock(now func() time.Time) Option
 ```
 
-WithFDClock sets the clock whose time a CANopen FD [Producer](#type-producer) puts into its messages (TIME\_OF\_DAY; default: none, the field is 0). A time outside the TIME\_OF\_DAY range is sent as 0.
+WithFDClock sets the clock whose time a CANopen FD [Producer](#type-producer) puts into its messages (TIME\_OF\_DAY; default: none, the field is 0). A time outside the TIME\_OF\_DAY range is sent as 0. The clock runs on a goroutine of its own, at most one call at a time: one that does not return normally or within DefaultClockTimeout gives time 0 and is counted (ProducerStats.ClockFailures).
 
 #### func WithFDInfo
 
@@ -468,7 +509,7 @@ WithFDLayout selects the CANopen FD emergency layout (both services; default FDL
 func WithHandler(h func(Event)) Option
 ```
 
-WithHandler calls h for every emergency message a [Consumer](#type-consumer) receives, on its goroutine, one call at a time; h must not block for long. The event is the handler's own (its FD message is a copy). The handler may call the consumer's methods, and [Consumer.Close](#func-consumer-close), which then does not wait for that goroutine. A handler that does not return normally is logged with its stack, and the next message is delivered.
+WithHandler calls h for every emergency message a [Consumer](#type-consumer) receives, in order, one call at a time, on a goroutine of the consumer's own: never on the goroutine receiving the messages, which goes on while h runs (the messages wait in a bounded queue, [WithEventQueue](#func-witheventqueue); a message lost on the way is announced with the next one, Event.LostBefore). The event is the handler's own (its FD message is a copy). The handler may call the consumer's methods, and [Consumer.Close](#func-consumer-close), which then returns at once. Close waits at most one second for the queued messages; past it a handler still running is left running and counted (ConsumerStats.HandlerAbandoned). A handler that does not return normally is logged with its stack, and the next message is delivered.
 
 #### func WithHistory
 
@@ -652,6 +693,11 @@ type ProducerStats struct {
 	Suppressed uint64 `json:"suppressed"` // messages not sent: COB-ID invalid
 	Dropped    uint64 `json:"dropped"`    // messages lost: queue full, or pending at Close
 	Errors     uint64 `json:"errors"`     // send failures
+	// ClockFailures counts the calls of the clock of [WithFDClock] that
+	// did not return normally, took longer than [DefaultClockTimeout], or
+	// were not made because an earlier one still ran: the message carries
+	// time 0.
+	ClockFailures uint64 `json:"clockFailures"`
 }
 ```
 

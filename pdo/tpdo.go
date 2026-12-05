@@ -33,6 +33,12 @@ type TPDOStats struct {
 	// PDO. A SYNC that finds it in progress counts in WindowMissed, and
 	// Transmit fails with canopen.ErrBusy.
 	Busy uint64 `json:"busy"`
+	// SyncsDropped counts SYNCs handed over with [TPDO.QueueSync] that
+	// were replaced by a newer one before the TPDO processed them.
+	SyncsDropped uint64 `json:"syncsDropped"`
+	// ClockTimeouts counts the calls of the clock of [WithClock] that took
+	// too long or were not made because one still ran.
+	ClockTimeouts uint64 `json:"clockTimeouts"`
 }
 
 // TPDO is a transmit PDO of a device: it reads its parameters from the
@@ -69,7 +75,9 @@ type TPDOStats struct {
 // transmits only while enabled ([TPDO.SetEnabled]: NMT operational) and
 // active ([Config.Active]). Mapped objects are read with remote reads, so
 // read hooks may supply values. SYNC reaches the TPDO through
-// [TPDO.OnSync], which the node wires to its SYNC consumer.
+// [TPDO.QueueSync], which the node wires to its SYNC consumer (the read
+// hooks then run on the TPDO's goroutine), or [TPDO.OnSync] (on the
+// caller's).
 type TPDO struct {
 	base
 
@@ -85,10 +93,18 @@ type TPDO struct {
 	evDue     time.Time // event timer deadline
 	acc       access    // the reads of a transmission
 	errs      []error   // their errors (while acc is reserved)
+	syncQ     queuedSync
 
 	st struct {
-		sent, sendErrors, readErrors, unchanged, syncs, rtrs, eventTimers, windowMissed, busy atomic.Uint64
+		sent, sendErrors, readErrors, unchanged, syncs, rtrs, eventTimers, windowMissed, busy, syncsDropped atomic.Uint64
 	}
+}
+
+// queuedSync is a SYNC handed over with QueueSync.
+type queuedSync struct {
+	set     bool
+	counter uint8
+	end     time.Time
 }
 
 // NewTPDO returns TPDO n (1..512) of a device with the dictionary d. It
@@ -100,6 +116,9 @@ func NewTPDO(bus canopen.Bus, d *od.Dictionary, n int, opts ...Option) (*TPDO, e
 		return nil, err
 	}
 	t.remote = canbus.RemoteOnly
+	// A remote request asks for the current value: when requests pile up
+	// the newest are kept (each answer samples the objects anyway).
+	t.subOpts = []canbus.SubscribeOption{canbus.WithOverflow(canbus.DropOldest)}
 	t.reset = t.resetLocked
 	t.wantSub = func() bool { return t.active && t.cfg.COBID&canopen.COBNoRTR == 0 && !t.opt.fd }
 	t.onValue = t.watchValues
@@ -135,7 +154,44 @@ func (t *TPDO) Stats() TPDOStats {
 		Sent: t.st.sent.Load(), SendErrors: t.st.sendErrors.Load(), ReadErrors: t.st.readErrors.Load(),
 		Unchanged: t.st.unchanged.Load(), Syncs: t.st.syncs.Load(), RTRs: t.st.rtrs.Load(),
 		EventTimers: t.st.eventTimers.Load(), WindowMissed: t.st.windowMissed.Load(), Busy: t.st.busy.Load(),
+		SyncsDropped: t.st.syncsDropped.Load(), ClockTimeouts: t.opt.clockTimeouts(),
 	}
+}
+
+// QueueSync processes a SYNC (its counter and the end of its synchronous
+// window, as [TPDO.OnSyncWindow] takes them) but never runs the
+// application's code on the caller (a SYNC consumer serving every PDO of
+// a node): when a mapped object has a read hook of the application, the
+// SYNC is handed to the TPDO's own goroutine, so that a slow hook delays
+// this TPDO only; otherwise it is processed at once. A SYNC still waiting
+// when the next one arrives is replaced and counted
+// (TPDOStats.SyncsDropped).
+func (t *TPDO) QueueSync(counter uint8, windowEnd time.Time) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	if !t.runsApp(t.cfg.Mapping, true) {
+		t.mu.Unlock()
+		t.OnSyncWindow(counter, windowEnd)
+		return
+	}
+	if t.syncQ.set {
+		t.st.syncsDropped.Add(1)
+	}
+	t.syncQ = queuedSync{set: true, counter: counter, end: windowEnd}
+	t.mu.Unlock()
+	t.poke()
+}
+
+// takeSync takes the SYNC QueueSync handed over, if any.
+func (t *TPDO) takeSync() (queuedSync, bool) {
+	t.mu.Lock()
+	s := t.syncQ
+	t.syncQ = queuedSync{}
+	t.mu.Unlock()
+	return s, s.set
 }
 
 // SetEnabled enables (NMT operational) or disables the TPDO. Enabling an
@@ -153,6 +209,7 @@ func (t *TPDO) resetLocked() {
 	t.syncReq, t.evChange, t.hasSample = false, false, false
 	t.evForce = false
 	t.evDue = time.Time{}
+	t.syncQ = queuedSync{}
 	if et := t.cfg.EventTimer; et > 0 && t.enabled && t.active && t.cfg.TransmissionType.EventDriven() {
 		t.evDue = time.Now().Add(time.Duration(et) * time.Millisecond)
 	}
@@ -183,7 +240,9 @@ func (t *TPDO) event(force bool) {
 
 // OnSync processes a SYNC with its counter (0 for a SYNC without one),
 // received now. It sends the TPDO from the calling goroutine when it is
-// due, within the synchronous window the dictionary's 0x1007 defines.
+// due, within the synchronous window the dictionary's 0x1007 defines: the
+// read hooks of the mapped objects run before it returns. A SYNC consumer
+// serving several PDOs uses [TPDO.QueueSync] instead.
 func (t *TPDO) OnSync(counter uint8) { t.OnSyncWindow(counter, t.windowEnd()) }
 
 // OnSyncWindow processes a SYNC as [TPDO.OnSync] does, with the end of its
@@ -315,6 +374,9 @@ func (t *TPDO) read(m Mapping) (data []byte, busy bool, err error) {
 	}
 	vals := make([][]byte, len(m))
 	bad, err := t.readReserved(m, vals)
+	if bad == abandonedRead {
+		return nil, false, canopen.ErrClosed
+	}
 	if bad >= 0 {
 		t.st.readErrors.Add(1)
 		t.log.Warn("read mapped object", "object", m[bad], "err", err)
@@ -331,17 +393,20 @@ func (t *TPDO) read(m Mapping) (data []byte, busy bool, err error) {
 // readReserved runs the reads with the reservation held and releases it;
 // it returns the first object that failed (-1: none) and its error. The
 // reads run the dictionary's read hooks, which are the application's
-// code.
+// code. Close abandons a read hook in progress (abandonedRead); the
+// reservation is then never released, as the TPDO is closed.
 func (t *TPDO) readReserved(m Mapping, vals [][]byte) (bad int, err error) {
 	a := &t.acc
-	defer a.release()
 	if cap(t.errs) < len(m) {
 		t.errs = make([]error, len(m))
 	}
 	errs := t.errs[:len(m)]
 	clear(errs)
 	a.log, a.d = t.log, t.d
-	a.run(m, vals, errs, true)
+	if a.run(t.ctx, m, vals, errs, true) {
+		return abandonedRead, canopen.ErrClosed
+	}
+	defer a.release()
 	for i, e := range errs {
 		if e != nil {
 			return i, e
@@ -349,6 +414,10 @@ func (t *TPDO) readReserved(m Mapping, vals [][]byte) (bad int, err error) {
 	}
 	return -1, nil
 }
+
+// abandonedRead is the result of readReserved when Close abandoned a read
+// hook.
+const abandonedRead = -2
 
 // transmit sends data and restarts the inhibit and event timers.
 func (t *TPDO) transmit(ctx context.Context, c canopen.COBID, data []byte) error {
@@ -408,6 +477,9 @@ func (t *TPDO) run() {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
+		if s, ok := t.takeSync(); ok {
+			t.OnSyncWindow(s.counter, s.end)
+		}
 		at := t.step()
 		f, got, stop := t.wait(timer, at)
 		if stop {

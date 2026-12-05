@@ -189,7 +189,7 @@ func (m *Master) Start() error {
 	}
 	flt := canbus.ExactStandard(SlaveID)
 	flt.Remote = canbus.RemoteDataOnly
-	sub, err := m.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}))
+	sub, err := m.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}), canbus.WithOverflow(canbus.DropNewest))
 	if err != nil {
 		return fmt.Errorf("lss: subscribe: %w", err)
 	}

@@ -3,6 +3,123 @@
 Notes for the releases whose behaviour changes need action from the
 application. RELEASE.md lists every change.
 
+## To v0.10.0
+
+No exported identifier is removed or changed (gorelease against v0.9.0
+reports additions only). go-canopen now requires go-canbus v0.12.0. The
+changes below are changes of behaviour: the application's code no
+longer runs on, or holds up, the goroutines that receive frames,
+supervise other nodes or keep time, and `Close` no longer waits without
+bound for it.
+
+### Handlers run on a delivery goroutine, through a bounded queue
+
+The handlers of `nmt` (`WithHeartbeatHandler`, `WithGuardHandler`,
+`WithStateHandler`, `WithCommandHandler`), `emcy`, `syncobj` and
+`timestamp` consumers, `pdo` (an RPDO's `WithReceiveHandler` and
+`WithErrorHandler`, a `Listener`'s handler), `mpdo`, `usdo.WithEvents`,
+`node` (`WithStateHandler`, `WithHeartbeatHandler`, `WithTimeHandler`,
+...) and `cia402.DriveConfig` (`OnError`, `OnTransition`) are called on a
+goroutine of the service's own, one call at a time and in order. The
+service no longer waits for them.
+
+- A handler that relied on holding the service (to apply back-pressure,
+  or to read the service's state before it changes) reads the event
+  instead: the state may have changed again by the time it runs
+  (`Slave.State`, `Node.State` hold the current one).
+- When a handler does not keep up, its queue (`WithEventQueue`, the
+  package's `DefaultEventQueue`; `cia402.DriveConfig.EventQueue`) drops
+  the oldest event, counts it in `EventsDropped` and announces it with
+  the next event (`LostBefore`). A handler that must see every event
+  returns at once and queues its work itself, or sets a larger queue.
+- A test that checked a handler's effect right after the call or frame
+  that causes it now waits for it.
+- Dictionary watchers (`od.Dictionary.Watch`) run on a goroutine of the
+  dictionary's own, after the write returned; a sub-object that changes
+  again before they ran is delivered once, with its latest value. Call
+  `Dictionary.SyncWatchers` to wait for the changes made so far.
+- The log handler of `WithLogger` is called on a goroutine of its own
+  through a bounded queue (`node.Stats.LogsDropped`).
+
+`sdo.WithEvents` and the `lss` slave's handlers stay synchronous.
+
+### The NMT slave's waits are bounded
+
+The Authorizer and the transition, reset and boot-up handlers of an
+`nmt.Slave` (a node's `WithNMTAuthorizer` and its own handlers) run with
+a bounded wait, `nmt.WithHandlerTimeout` (default
+`nmt.DefaultHandlerTimeout`, 1 s). Past it a command is refused
+(`canopen.ErrLateDecision`) or the transition, reset or boot-up goes on;
+the late call is left running, and that handler is not called again
+until it returned (`SlaveStats.HandlersSkipped`). Set a longer timeout
+for a handler that needs it.
+
+`Slave.SetState` and `Slave.Reset` (and the node's) from the transition
+handler fail with an error wrapping `canopen.ErrBusy`; before, they
+deadlocked. `Slave.Reset` returns when its context ends while another
+reset runs.
+
+### `Close` abandons a callback that blocks
+
+`Close` of every service, the node and the master returns within its
+bound while a handler, dictionary hook, decision or store call of the
+application blocks: the call is abandoned (it goes on on its own
+goroutine, and the dictionary refuses the writes it makes from then on
+with `canopen.ErrClosed`) and counted (`HandlerAbandoned`, `Abandoned`).
+Queued events are delivered for at most one second. A test that relied
+on `Close` waiting for a handler waits for the handler itself.
+
+### Parameter store transactions are bounded
+
+A store transaction of `node.WithStore` (a save, a restore of the
+defaults, the LSS store; the load of a reset) runs on a goroutine of its
+own, bounded by `node.WithStoreTimeouts` (defaults
+`node.DefaultStoreTimeout`, 5 s, and `node.DefaultResetStoreTimeout`,
+500 ms). Past it the transaction fails with `node.ErrStoreUncertain`
+(whether the parameters were saved is not known), and every transaction
+is refused with an error wrapping `canopen.ErrBusy` until the store's
+call returns; a remote "save" or "load" is refused with SDO abort
+0x08000021. A reset whose load does not end in time goes on with the
+dictionary's values (`node.Stats.StoreResetSkipped`). `SaveParameters`
+from `Store.Save` fails with `ErrBusy`; before, it deadlocked.
+
+### Clocks of the application are bounded
+
+`pdo.WithClock`, `emcy.WithFDClock` and `timestamp.WithClock` run on a
+goroutine of their own, bounded by the package's `DefaultClockTimeout`
+(10 ms), and never under a lock of the service.
+
+### PDOs
+
+- An RPDO writes its mapped objects on a goroutine of its own when they
+  have a hook of the application, so its deadline monitoring (EMCY
+  0x8250) goes on; a PDO that waits to be written is replaced by the next
+  one (`RPDOStats.Coalesced`): the dictionary gets the latest data.
+- The node hands a received SYNC to each PDO (`TPDO.QueueSync`,
+  `RPDO.QueueSync`); one PDO's hook delays no other PDO.
+- Frames the bus dropped before a received PDO (`canbus.Frame.LostBefore`)
+  are counted (`RPDOStats.Dropped`) and announced to
+  `WithReceiveEventHandler` (`ReceiveEvent.LostBefore`).
+
+### USDO server
+
+Accesses that run the application's code (the Authorizer, hooks) run on
+a goroutine per access, at most `usdo.WithMaxSessions` at a time; one
+more is refused with `AbortBusy`. A hook that blocks holds up its own
+transfer only.
+
+### go-canbus v0.12.0 and subscription overflow
+
+go-canbus v0.12.0 drops the oldest frame of a full subscription by
+default (DropOldest) and reports the frames lost before a delivered one
+(`Frame.LostBefore`). go-canopen sets the policy of every subscription it
+makes: DropNewest for the request/response protocols (SDO, USDO, LSS),
+whose state expects the oldest frame waiting, and DropOldest for the
+streams where the latest frame matters (NMT, heartbeat, node guarding,
+SYNC, TIME, EMCY, PDOs, MPDOs). The application's own subscriptions on
+the same `canbus.Bus` follow go-canbus's default; see go-canbus's
+release notes.
+
 ## To v0.9.0
 
 Policy 1.8 of otfabric/engineering: COP-2, COP-8 and the containment of

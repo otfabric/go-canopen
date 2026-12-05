@@ -96,7 +96,7 @@ func (c *Client) NodeID() canopen.NodeID { return c.node }
 // them to the transfers.
 func (c *Client) Start() error {
 	return c.lc.Start(func(context.Context) (func(context.Context), error) {
-		sub, err := c.bus.Subscribe(canbus.WithFilters(filter(canopen.FuncSDOTx)))
+		sub, err := c.bus.Subscribe(canbus.WithFilters(filter(canopen.FuncSDOTx)), canbus.WithOverflow(canbus.DropNewest))
 		if err != nil {
 			return nil, fmt.Errorf("usdo: subscribe: %w", err)
 		}

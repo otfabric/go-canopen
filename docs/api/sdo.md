@@ -53,7 +53,7 @@ Segmented transfers carry no checksum: CiA 301 relies on the CAN CRC. A corrupte
 
 The client's timeout bounds the wait for each response; the server's bounds the pause between requests of a transfer, and aborts it with [canopen.AbortTimeout](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortTimeout). With [WithRetries](#func-withretries) the client repeats a transfer after its own timeout and after a server's timeout abort (the server times out first when a request was lost). The client keeps one subscription for its lifetime; it discards stale messages before each transfer and resubscribes after a failed one.
 
-A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)). The dictionary's hooks and watchers run on a goroutine of their own while the server waits: one that panics or calls runtime.Goexit aborts its transfer with canopen.AbortGeneral, and the server goes on. An SDO request names no client: its COB-ID is all the server knows of the sender.
+A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)). The dictionary's hooks run on a goroutine of their own while the server waits: one that panics or calls runtime.Goexit aborts its transfer with canopen.AbortGeneral, and the server goes on; [Server.Close](#func-server-close) abandons one still running. An SDO request names no client: its COB-ID is all the server knows of the sender.
 
 ## Constants
 
@@ -584,7 +584,7 @@ COBIDs returns the COB-IDs the server uses: client to server (received) and serv
 func (s *Server) Close() error
 ```
 
-Close stops the server and waits for it. It is safe to call more than once and from several goroutines: every call returns only when the server's goroutine has ended, that is, when a dictionary hook the server was running has returned. Called from such a hook (on the server's goroutine) it does not wait for that goroutine, which ends when the hook returns.
+Close stops the server and waits for its goroutine. It is safe to call more than once and from several goroutines. A dictionary hook, event handler or Authorizer of the application the server is running is abandoned: it goes on on its own goroutine, the dictionary refuses its writes, and it is counted (ServerStats.HandlerAbandoned), so Close does not wait for it. Called from such a hook it does not wait for the server's goroutine.
 
 #### func (Server) Enabled
 
@@ -654,7 +654,7 @@ a runs on a goroutine of its own while the server's goroutine waits: meanwhile t
 func WithEvents(h func(Event)) ServerOption
 ```
 
-WithEvents makes the server report its \[Event]s to h, synchronously on the server's goroutine (h runs on a goroutine of its own while the server waits, so it must return at once). Nothing is queued or dropped. A panic or runtime.Goexit in h is logged and changes nothing the server does; h gets a copy.
+WithEvents makes the server report its \[Event]s to h, synchronously on the server's goroutine (h runs on a goroutine of its own while the server waits, so it must return at once). Nothing is queued or dropped. A panic or runtime.Goexit in h is logged and changes nothing the server does; h gets a copy. [Server.Close](#func-server-close) does not wait for h: a call still running is abandoned and counted (ServerStats.HandlerAbandoned).
 
 #### func WithFenced
 
@@ -692,6 +692,9 @@ type ServerStats struct {
 	Reacks          uint64 `json:"reacks"`          // block acknowledgements repeated
 	Ignored         uint64 `json:"ignored"`         // messages ignored (out of sequence, stale, disabled)
 	SendErrors      uint64 `json:"sendErrors"`      // messages the bus failed to send
+	// HandlerAbandoned counts dictionary hooks and event handlers of the
+	// application Close abandoned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 

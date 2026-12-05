@@ -4,6 +4,7 @@ package od
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"math"
 	"strings"
@@ -240,6 +241,7 @@ func TestHooksAndWatchers(t *testing.T) {
 		t.Fatal("refused write stored", v)
 	}
 	_ = d.Set(0x2000, 0, []byte{3})
+	_ = d.SyncWatchers(context.Background())
 	cancel()
 	_ = d.Set(0x2000, 0, []byte{4})
 	if strings.Join(seen, ",") != "2007:03,2000:00" {
@@ -302,6 +304,7 @@ func TestResetAndNodeID(t *testing.T) {
 	if v, _ := d.GetUint(0x2000, 0); v != 7 {
 		t.Fatal(v)
 	}
+	_ = d.SyncWatchers(context.Background())
 	if len(changed) == 0 {
 		t.Fatal("no watcher calls")
 	}

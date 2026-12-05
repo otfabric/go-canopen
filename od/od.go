@@ -171,14 +171,20 @@ func (o *Object) Sub(sub uint8) *Variable {
 // upload: the hook must not modify it afterwards, nor return a buffer
 // that other code modifies.
 //
-// Hooks and watchers run on the goroutine that accesses the dictionary:
-// the application's own for its calls; for a remote access a service
-// makes (the SDO or USDO server, an RPDO, an MPDO consumer, the caller of
-// a TPDO's OnSync or Transmit, the NMT slave for the restore of a reset)
-// a goroutine of their own, on which the access runs while the service's
-// goroutine waits for it. The dictionary holds no lock while they run:
-// they may call the dictionary, and the service, whose other work waits
-// until they return, so they must not block for long. A PDO's access of
+// Hooks run on the goroutine that accesses the dictionary: the
+// application's own for its calls; for a remote access a service makes
+// (the SDO or USDO server, an RPDO, an MPDO consumer, the caller of a
+// TPDO's OnSync or Transmit, the NMT slave for the restore of a reset) a
+// goroutine of their own, on which the access runs while the service
+// waits for it. Services keep that wait off the goroutines that receive
+// frames and supervise: an RPDO writes on a goroutine of its own, so its
+// deadline monitoring goes on; the USDO server runs each access on its
+// own goroutine, bounded by its session limit, so other transfers go on.
+// The dictionary holds no lock while they run: they may call the
+// dictionary, and the service. When the service is closed while a hook
+// runs, the access is abandoned: the hook goes on on its goroutine, and
+// the dictionary refuses the writes it makes from then on
+// ([canopen.ErrClosed]). A PDO's access of
 // its mapped objects is a reservation: a call that would access the same
 // PDO's objects again while it is held (TPDO.Transmit of its own PDO from
 // a read hook) fails at once with [canopen.ErrBusy] instead of waiting. A hook may close
@@ -204,11 +210,16 @@ type ReadHook func(v *Variable, stored []byte) ([]byte, error)
 type WriteHook func(v *Variable, data []byte) error
 
 // Watcher is called after a value changed, by a remote or a local write.
-// data is the watcher's own copy of the new value. The goroutine it runs
-// on, what it may call and what happens when it does not return normally
-// are as for a [ReadHook]; the value is stored by then, and a watcher
-// that does not return normally keeps the watchers registered after it
-// from seeing that change.
+// data is the watcher's own copy of the new value. Watchers run on a
+// goroutine of the dictionary's own, never on the goroutine that wrote,
+// in the order the sub-objects first changed: a sub-object that changes
+// again before its watchers were called is delivered once, with its
+// latest value (counted in [WatcherStats].Coalesced), so what waits is
+// bounded by the dictionary's size. [Dictionary.SyncWatchers] waits for
+// the changes made before it. A watcher may call the dictionary. One
+// that panics or calls runtime.Goexit is counted
+// ([WatcherStats].Failed); the watchers registered after it do not see
+// that change, and the next changes are delivered.
 type Watcher func(v *Variable, data []byte)
 
 // hookKey addresses a sub-object (sub ≥ 0) or every sub-object of an
@@ -228,8 +239,10 @@ type Dictionary struct {
 	reads    map[hookKey][]hook[ReadHook]
 	writes   map[hookKey][]hook[WriteHook]
 	watchers map[int]Watcher
-	appW     int
+	libW     map[int]bool // the watchers callback.Library marked
 	nextW    int
+
+	notes notifier // the application's watchers, on a goroutine of their own
 }
 
 func init() {
@@ -242,12 +255,13 @@ func init() {
 // runsApp reports whether a remote access of the sub-object (a write
 // when write is set) calls the application's code: a hook, or for a
 // write a watcher, that callback.Library did not mark when it was
-// registered (appW counts those watchers).
+// registered. The application's watchers run on the dictionary's own
+// goroutine (see [Watcher]), not on the writer's.
 func (d *Dictionary) runsApp(index uint16, sub uint8, write bool) bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if write {
-		return d.appW > 0 || appHook(d.writes, index, sub)
+		return appHook(d.writes, index, sub)
 	}
 	return appHook(d.reads, index, sub)
 }
@@ -274,6 +288,7 @@ func New(node canopen.NodeID) *Dictionary {
 		reads:    map[hookKey][]hook[ReadHook]{},
 		writes:   map[hookKey][]hook[WriteHook]{},
 		watchers: map[int]Watcher{},
+		libW:     map[int]bool{},
 	}
 }
 
@@ -507,6 +522,11 @@ func (d *Dictionary) Write(index uint16, sub uint8, data []byte) error {
 			return err
 		}
 	}
+	if callback.IsAbandoned() {
+		// A service abandoned this access (it was closed, or its bound
+		// passed): the late write is not applied.
+		return canopen.ErrClosed
+	}
 	d.store(v, data)
 	return nil
 }
@@ -631,13 +651,21 @@ func (d *Dictionary) store(v *Variable, data []byte) {
 	d.mu.Lock()
 	d.values[v] = data
 	ws := make([]Watcher, 0, len(d.watchers))
+	app := false
 	keys := make([]int, 0, len(d.watchers))
 	for k := range d.watchers {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		ws = append(ws, d.watchers[k])
+		if d.libW[k] {
+			ws = append(ws, d.watchers[k])
+		} else {
+			app = true
+		}
+	}
+	if app {
+		d.notes.changed(d, v, data)
 	}
 	d.mu.Unlock()
 	for _, w := range ws {
@@ -787,18 +815,31 @@ func (d *Dictionary) Watch(w Watcher) (cancel func()) {
 	id := d.nextW
 	d.nextW++
 	d.watchers[id] = w
-	lib := callback.IsLibrary(w)
-	if !lib {
-		d.appW++
+	if callback.IsLibrary(w) {
+		d.libW[id] = true
 	}
 	return func() {
 		d.mu.Lock()
-		if _, ok := d.watchers[id]; ok {
-			delete(d.watchers, id)
-			if !lib {
-				d.appW--
-			}
-		}
+		delete(d.watchers, id)
+		delete(d.libW, id)
 		d.mu.Unlock()
 	}
+}
+
+// appWatchers returns the application's watchers, in registration order.
+func (d *Dictionary) appWatchers() []Watcher {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	keys := make([]int, 0, len(d.watchers))
+	for k := range d.watchers {
+		if !d.libW[k] {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	ws := make([]Watcher, len(keys))
+	for i, k := range keys {
+		ws[i] = d.watchers[k]
+	}
+	return ws
 }

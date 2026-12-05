@@ -100,5 +100,8 @@
 // A [Server] asks the application about every transfer before it
 // accesses the dictionary ([WithAuthorizer]) and reports the facts of
 // every transfer ([WithEvents]); the client node-ID of a request is the
-// one its CAN-ID claims.
+// one its CAN-ID claims. The Authorizer and the dictionary's hooks run on
+// a goroutine per access, at most [WithMaxSessions] at a time (one more
+// is refused with AbortBusy): a hook that blocks holds up its own
+// transfer only, and the server answers the others meanwhile.
 package usdo

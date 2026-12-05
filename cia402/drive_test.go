@@ -15,8 +15,19 @@ import (
 )
 
 type transitionLog struct {
-	mu  sync.Mutex
-	log []Transition
+	mu    sync.Mutex
+	log   []Transition
+	drive *Drive // whose queued callbacks the log waits for
+}
+
+// settle waits until the drive's queued callbacks ran.
+func (d *Drive) settle() {
+	if d == nil || d.q == nil {
+		return
+	}
+	for end := time.Now().Add(5 * time.Second); !d.q.Idle() && time.Now().Before(end); {
+		time.Sleep(50 * time.Microsecond)
+	}
 }
 
 func (l *transitionLog) add(from, to State, n int) {
@@ -26,12 +37,14 @@ func (l *transitionLog) add(from, to State, n int) {
 }
 
 func (l *transitionLog) reset() {
+	l.drive.settle()
 	l.mu.Lock()
 	l.log = nil
 	l.mu.Unlock()
 }
 
 func (l *transitionLog) numbers() []int {
+	l.drive.settle()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []int
@@ -69,6 +82,7 @@ func newTestDrive(t *testing.T, cfg DriveConfig) *testDrive {
 	}
 	t.Cleanup(d.Close)
 	td.drive = d
+	td.log.drive = d
 	return td
 }
 
@@ -395,6 +409,7 @@ func TestDriveFault(t *testing.T) {
 	if td.state() != SwitchOnDisabled {
 		t.Fatal("fault reset failed")
 	}
+	td.drive.settle()
 	td.mu.Lock()
 	defer td.mu.Unlock()
 	if !equalInts(intsOf(td.errors), []int{0x2310, 0x5441, 0, 0x1000, 0}) {

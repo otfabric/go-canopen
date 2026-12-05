@@ -267,11 +267,40 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   then does not wait for the goroutine the callback runs on. A handler
   that runs inside `Start` (the NMT state handler of the boot-up) closes
   the node or slave when `Start` is done, and `Start` returns `ErrClosed`.
-  Cases that still wait for ever, and are the application's to avoid: a
-  callback that blocks; two callbacks on different goroutines that each
-  close a service the other runs on; a dictionary hook that closes its
-  node while an NMT reset of that node is replacing the SDO server the
-  hook runs on (the reset waits for the hook, and Close for the reset).
+  Since v0.10.0 Close does not wait for ever for a callback that blocks:
+  it abandons it (the callback goes on on its own goroutine, the
+  dictionary refuses the writes it makes from then on, and it is counted
+  in `HandlerAbandoned` or `Abandoned`) and delivers queued events for at
+  most one second. An abandoned callback is not stopped: Go cannot stop a
+  goroutine, so its goroutine and what it holds stay until it returns,
+  and the application's own resources it uses are the application's to
+  release.
+- **Bounded delivery drops events.** Since v0.10.0 a handler that does
+  not keep up loses the oldest events waiting for it (counted in
+  `EventsDropped`, announced with `LostBefore`), and the frames the bus
+  dropped before a delivered one are announced the same way. A handler
+  that must see every event keeps up (returns at once, and queues the
+  work itself) or sets a larger `WithEventQueue`. Dictionary watchers see
+  the latest value of a sub-object that changed several times before
+  they ran (`od.WatcherStats.Coalesced`); an RPDO whose writes wait for a
+  slow hook applies the latest PDO (`RPDOStats.Coalesced`).
+- **Bounded waits refuse or go on.** The NMT slave waits at most
+  `nmt.WithHandlerTimeout` (default 1 s) for its Authorizer and its
+  transition, reset and boot-up handlers: past it a command is refused
+  (`ErrLateDecision`) or the transition, reset or boot-up goes on, and
+  that handler is not called again until the late call returned
+  (`HandlersSkipped`; an Authorizer still running refuses with
+  `ErrBusy`). A parameter store transaction that does not end within
+  `node.WithStoreTimeouts` fails with `node.ErrStoreUncertain`: whether
+  the parameters were saved is not known, and every store transaction is
+  refused (`ErrBusy`, SDO abort 0800 0021h) until the store's call
+  returns. A reset that cannot load the stored parameters in time goes on
+  with the dictionary's values (`node.Stats.StoreResetSkipped`). A clock
+  of the application (`pdo.WithClock`, `emcy.WithFDClock`,
+  `timestamp.WithClock`) that does not answer within the package's
+  `DefaultClockTimeout` is replaced for that call by the system clock
+  (PDO) or by time 0 (EMCY), or skips that message (TIME), and is not
+  called again until it returned.
 - **Callbacks that do not return normally** are stopped and logged
   (`callback did not return normally`, OBSERVABILITY.md) where the
   library calls them on its own goroutines, and in the handler calls of
@@ -309,10 +338,11 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   registered while the access is in progress may run on the service's
   goroutine for that access (a panic is still stopped and logged; a
   `runtime.Goexit` would end the service). A node passes a received
-  SYNC to its PDOs on the SYNC consumer's goroutine, without a hand-off
-  (the PDOs' dictionary accesses are guarded where they are made), so
-  that the synchronous window of the SYNC is in force when the next
-  RPDO is received.
+  SYNC to its PDOs on the SYNC consumer's goroutine (`QueueSync`), so
+  that the synchronous window of the SYNC is in force when the next RPDO
+  is received; since v0.10.0 a PDO whose mapped objects have a hook of
+  the application processes it on the PDO's own goroutine, so that one
+  PDO's hook delays no other PDO.
 
 ## Decision points
 

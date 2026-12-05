@@ -201,7 +201,9 @@ func WithAuthorizer(a Authorizer) ServerOption {
 // on the server's goroutine (h runs on a goroutine of its own while the
 // server waits, so it must return at once). Nothing is queued or
 // dropped. A panic or runtime.Goexit in h is logged and changes nothing
-// the server does; h gets a copy.
+// the server does; h gets a copy. [Server.Close] does not wait for h: a
+// call still running is abandoned and counted
+// (ServerStats.HandlerAbandoned).
 func WithEvents(h func(Event)) ServerOption {
 	return serverOption(func(c *config) { c.events = h })
 }

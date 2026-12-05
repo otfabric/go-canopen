@@ -3,6 +3,7 @@
 package nmt
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -122,10 +123,10 @@ func TestCaptureLifeGuarding(t *testing.T) {
 	if got != life {
 		t.Fatalf("life time %v, want %v", got, life)
 	}
-	if evs := r.checkLife(start.Add(recorded - 5*time.Millisecond)); len(evs) != 0 {
+	if evs := r.checkLife(context.Background(), start.Add(recorded-5*time.Millisecond)); len(evs) != 0 {
 		t.Errorf("before the life time: %v", evs)
 	}
-	if evs := r.checkLife(start.Add(recorded)); len(evs) != 1 || evs[0].Kind != GuardTimeout {
+	if evs := r.checkLife(context.Background(), start.Add(recorded)); len(evs) != 1 || evs[0].Kind != GuardTimeout {
 		t.Errorf("at the drive's report: %v", evs)
 	}
 }

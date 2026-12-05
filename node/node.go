@@ -110,8 +110,15 @@ type Node struct {
 	resets     atomic.Uint64
 	suppressed atomic.Uint64
 
-	storeMu sync.Mutex // serialises parameter saves and restores
-	unhook  []func()   // removes the dictionary hooks the node registered
+	// storeSem is the reservation of the parameter store: one
+	// transaction at a time (store.go).
+	storeSem       chan struct{}
+	storeBusy      atomic.Uint64
+	storeAbandoned atomic.Uint64
+	storeSkipped   atomic.Uint64
+	unhook         []func() // removes the dictionary hooks the node registered
+
+	q appQueues // the application's handlers
 
 	// The PDOs' processing of the node's own SYNC runs on a goroutine of
 	// its own (ownSyncs), not on the SYNC producer's: the producer only
@@ -154,6 +161,7 @@ func New(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Node, error) {
 	n := &Node{
 		bus: bus, d: d, cfg: newConfig(opts),
 		lost: map[canopen.NodeID]bool{}, pdoErr: map[uint16]map[int]bool{},
+		storeSem: make(chan struct{}, 1),
 	}
 	if err := n.cfg.checkServerOptions(); err != nil {
 		return nil, err
@@ -166,6 +174,7 @@ func New(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Node, error) {
 		return nil, fmt.Errorf("node: dictionary node-ID %d: %w", id, err)
 	}
 	n.log = n.cfg.log.With("node", int(id))
+	n.q = newAppQueues(&n.cfg, n.cfg.drive)
 	if err := n.loadStored(0); err != nil {
 		return nil, err
 	}
@@ -216,8 +225,12 @@ func (n *Node) build(id canopen.NodeID) error {
 	if n.cfg.fd {
 		nopts = append(nopts, nmt.WithFD(n.cfg.brs))
 	}
-	slaveOpts := append(nopts, nmt.WithTransitionHandler(n.onTransition), nmt.WithStateHandler(n.onState),
-		nmt.WithResetHandler(n.onReset), nmt.WithBootUpHandler(n.onBootUp))
+	// The node's own handlers are the library's: the NMT slave runs them
+	// on its goroutine, in order with the commands. They call the
+	// application's code only through the node's queues (events.go) and
+	// the bounded store transaction (store.go).
+	slaveOpts := append(nopts, nmt.WithTransitionHandler(callback.Lib(n.onTransition)), nmt.WithStateHandler(callback.Lib(n.onState)),
+		nmt.WithResetHandler(callback.Lib(n.onReset)), nmt.WithBootUpHandler(callback.Lib(n.onBootUp)))
 	n.slave, err = nmt.NewSlave(n.bus, id, append(slaveOpts, n.nmtOptions()...)...)
 	if err != nil {
 		return err
@@ -231,16 +244,20 @@ func (n *Node) build(id canopen.NodeID) error {
 	if n.cfg.drive != nil {
 		dc := *n.cfg.drive
 		user := dc.OnError
-		dc.OnError = func(code uint16) {
+		// The drive's handlers: the node's emergency at once, the
+		// application's through the node's queue.
+		dc.OnError = callback.Lib(func(code uint16) {
 			n.onDriveError(code)
-			if user != nil {
-				callback.Do(n.log, "drive error handler", func() { user(code) })
+			if user != nil && n.q.drive != nil {
+				n.q.drive.Push(driveEvent{code: code})
 			}
-		}
-		if tr := dc.OnTransition; tr != nil {
-			dc.OnTransition = func(from, to cia402.State, t int) {
-				callback.Do(n.log, "drive transition handler", func() { tr(from, to, t) })
-			}
+		})
+		if dc.OnTransition != nil {
+			dc.OnTransition = callback.Lib(func(from, to cia402.State, t int) {
+				if n.q.drive != nil {
+					n.q.drive.Push(driveEvent{transition: true, from: from, to: to, t: t})
+				}
+			})
 		}
 		if n.drive, err = cia402.NewDrive(n.d, dc); err != nil {
 			return fmt.Errorf("node: drive: %w", err)
@@ -263,12 +280,12 @@ func (n *Node) build(id canopen.NodeID) error {
 		}
 	}
 	if n.has(od.IndexConsumerHeartbeat) && !n.cfg.noHBCons {
-		if n.hbCons, err = nmt.NewHeartbeatConsumer(n.bus, append(nopts, nmt.WithHeartbeatHandler(n.onHeartbeat))...); err != nil {
+		if n.hbCons, err = nmt.NewHeartbeatConsumer(n.bus, append(nopts, nmt.WithHeartbeatHandler(callback.Lib(n.onHeartbeat)))...); err != nil {
 			return err
 		}
 	}
 	if n.has(od.IndexGuardTime, od.IndexLifeTimeFactor) && !n.cfg.fd {
-		if n.guard, err = nmt.NewGuardResponder(n.bus, id, n.slave.State, nmt.WithLogger(lg), nmt.WithDictionary(n.d), nmt.WithGuardHandler(n.onGuard)); err != nil {
+		if n.guard, err = nmt.NewGuardResponder(n.bus, id, n.slave.State, nmt.WithLogger(lg), nmt.WithDictionary(n.d), nmt.WithGuardHandler(callback.Lib(n.onGuard))); err != nil {
 			return err
 		}
 	}
@@ -277,9 +294,10 @@ func (n *Node) build(id canopen.NodeID) error {
 		sopts = append(sopts, syncobj.WithFD(n.cfg.brs))
 	}
 	if n.has(od.IndexCOBIDSync) {
-		// The node's SYNC handler runs on the consumer's goroutine: the
-		// PDOs' dictionary accesses it makes are guarded, and an RPDO
-		// received right after a SYNC finds the window of that SYNC.
+		// The node's SYNC handler runs on the consumer's goroutine: it
+		// hands the SYNC to the PDOs (QueueSync), so that a dictionary
+		// hook of one PDO delays that PDO only, and an RPDO received right
+		// after a SYNC finds the window of that SYNC.
 		callback.Library(n.onSync)
 		if n.syncC, err = syncobj.NewConsumer(n.bus, append(sopts, syncobj.WithHandler(n.onSync))...); err != nil {
 			return err
@@ -294,14 +312,14 @@ func (n *Node) build(id canopen.NodeID) error {
 		}
 	}
 	if n.has(od.IndexCOBIDTime) {
-		if n.timeC, err = timestamp.NewConsumer(n.bus, timestamp.WithLogger(lg), timestamp.WithDictionary(n.d), timestamp.WithHandler(n.onTime)); err != nil {
+		if n.timeC, err = timestamp.NewConsumer(n.bus, timestamp.WithLogger(lg), timestamp.WithDictionary(n.d), timestamp.WithHandler(callback.Lib(n.onTime))); err != nil {
 			return err
 		}
 		if n.timeP, err = timestamp.NewProducer(n.gated(nil), timestamp.WithLogger(lg), timestamp.WithDictionary(n.d), timestamp.WithPeriod(n.cfg.timePer)); err != nil {
 			return err
 		}
 	}
-	popts := []pdo.Option{pdo.WithLogger(lg), pdo.WithErrorHandler(n.onPDOError)}
+	popts := []pdo.Option{pdo.WithLogger(lg), pdo.WithErrorHandler(callback.Lib(n.onPDOError))}
 	if n.cfg.fd {
 		popts = append(popts, pdo.WithFD(n.cfg.brs))
 		// The stop fence: a request that arrives after an NMT stop
@@ -476,11 +494,15 @@ func (n *Node) startProtocol() error {
 // safe to call more than once and from several goroutines: every call
 // returns only when the services have stopped.
 //
+// Close is bounded: a dictionary hook, store call or handler of the
+// application that is still running is abandoned (it goes on on its own
+// goroutine, and the dictionary refuses its writes) and counted
+// ([Stats.HandlerAbandoned] and the services' counters), and the queued
+// events of the application's handlers are delivered within one second.
+//
 // A handler of the node, and a dictionary hook the node's services call,
-// may call Close: Close then does not wait for the goroutine that handler
-// runs on, which ends when the handler returns; a Close on another
-// goroutine still waits for it. From a handler called by Start, Start
-// returns [canopen.ErrClosed].
+// may call Close: Close then does not wait for that handler. From a
+// handler called by Start, Start returns [canopen.ErrClosed].
 func (n *Node) Close() error {
 	if id := goid.ID(); id != 0 && n.starting.Load() == id {
 		// From a handler that Start called: Start holds the node, and
@@ -516,6 +538,7 @@ func (n *Node) shutdown() {
 		_ = srv.Close()
 	}
 	n.closeServices()
+	n.q.close()
 }
 
 // removeHooks removes the dictionary hooks the node registered.
@@ -642,8 +665,8 @@ func (n *Node) onState(sc nmt.StateChange) {
 			n.onDriveError(code)
 		}
 	}
-	if h := n.cfg.onState; h != nil {
-		callback.Do(n.log, "state handler", func() { h(sc) })
+	if q := n.q.state; q != nil {
+		q.Push(sc)
 	}
 	if bootUp && n.cfg.autoStart {
 		_ = n.slave.SetState(canopen.StateOperational)
@@ -680,11 +703,9 @@ func (n *Node) onReset(kind nmt.ResetKind) {
 	// The dictionary holds the defaults of the reset areas: the saved
 	// parameters of those areas replace them before the services read
 	// their configuration.
-	callback.Do(n.log, "store", func() {
-		if err := n.loadStored(kind); err != nil {
-			n.log.Warn("node reset: stored parameters", "error", err)
-		}
-	})
+	if err := n.loadStoredReset(kind); err != nil {
+		n.log.Warn("node reset: stored parameters not applied", "error", err)
+	}
 	configured := id != lss.Unconfigured
 	if configured {
 		if n.hbProd != nil {
@@ -775,8 +796,8 @@ func (n *Node) onHeartbeat(ev nmt.HeartbeatEvent) {
 		n.commBack(ev.Node)
 	default: // no special case
 	}
-	if h := n.cfg.onHB; h != nil {
-		callback.Do(n.log, "heartbeat handler", func() { h(ev) })
+	if q := n.q.hb; q != nil {
+		q.Push(ev)
 	}
 }
 
@@ -997,8 +1018,10 @@ func (n *Node) runOwnSyncs(ctx context.Context) {
 	}
 }
 
-// syncPDOs passes a SYNC to the PDOs: RPDOs apply their buffered data
-// first, then the TPDOs sample and send, within the SYNC's synchronous
+// syncPDOs passes a SYNC to the PDOs (QueueSync: a PDO whose mapped
+// objects run no hook or watcher of the application processes it at
+// once, the others on their own goroutine): RPDOs apply their buffered
+// data first, then the TPDOs sample and send, within the SYNC's synchronous
 // window (0x1007), which ends at windowEnd (zero: no window): measured
 // from the reception of a received SYNC and from the transmission of the
 // node's own.
@@ -1007,17 +1030,17 @@ func (n *Node) syncPDOs(counter uint8, windowEnd time.Time) {
 		return
 	}
 	for _, r := range n.rpdos {
-		r.OnSyncWindow(counter, windowEnd)
+		r.QueueSync(counter, windowEnd)
 	}
 	for _, t := range n.tpdos {
-		t.OnSyncWindow(counter, windowEnd)
+		t.QueueSync(counter, windowEnd)
 	}
 }
 
 // onTime delivers a TIME message to the application.
 func (n *Node) onTime(ev timestamp.Event) {
-	if h := n.cfg.onTime; h != nil && n.mayProduce() {
-		callback.Do(n.log, "time handler", func() { h(ev) })
+	if q := n.q.tm; q != nil && n.mayProduce() {
+		q.Push(ev)
 	}
 }
 

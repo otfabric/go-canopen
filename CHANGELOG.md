@@ -2,6 +2,21 @@
 
 Release notes with details are in [RELEASE.md](RELEASE.md).
 
+## v0.10.0 (2026-12-05)
+
+Security fixes (RELEASE.md, "Security").
+Behaviour change: the application's code no longer runs on, or holds up,
+the goroutines that receive frames, supervise other nodes or keep time.
+Handlers are delivered through bounded queues (`WithEventQueue`) whose
+losses are counted (`EventsDropped`) and announced (`LostBefore`); the
+NMT slave's Authorizer and handlers, the clocks and the parameter store
+run with bounded waits (`nmt.WithHandlerTimeout`,
+`node.WithStoreTimeouts`, `node.ErrStoreUncertain`); RPDOs and the USDO
+server's accesses run on goroutines of their own; dictionary watchers
+and log records are asynchronous; `Close` abandons a callback that
+blocks. Requires go-canbus v0.12.0; every subscription states its
+overflow policy. Migration notes in docs/upgrading.md.
+
 ## v0.9.0 (2026-12-04)
 
 Behaviour change: a PDO's access of its mapped objects is a reservation,

@@ -16,9 +16,15 @@ CANopen FD (CiA 1301) keeps the SYNC protocol (0 or 1 data byte, default CAN-ID 
 
 Timing: the producer uses a time.Ticker, so SYNC does not drift over time, but every message is subject to the scheduling latency of the Go runtime and the operating system (jitter typically in the tens to hundreds of microseconds on an idle system, more under load). Consumers timestamp SYNC with the frame's receive time when the transport reports one (SocketCAN does), which is closer to the bus than the handler call.
 
-Long-running services have Start, which subscribes before it returns, and Close, which stops them and waits for their goroutine; Close is safe to call more than once and from several goroutines, and after it the services send nothing ([canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed)). Callbacks run on the service's goroutine, one call at a time, and must not block for long. A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that does not return normally is logged with its stack ("callback did not return normally"), and the service goes on.
+Long-running services have Start, which subscribes before it returns, and Close, which stops them and waits for their goroutine; Close is safe to call more than once and from several goroutines, and after it the services send nothing ([canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed)). The application's handlers run on a delivery goroutine of the service, one call at a time, in order, never on the goroutine that receives frames: events wait in a bounded queue ([WithEventQueue](#func-witheventqueue)) that drops its oldest event when full and counts it (EventsDropped, LostBefore). Close waits at most one second for the queued events and abandons a handler still running (HandlerAbandoned). A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that does not return normally is logged with its stack ("callback did not return normally"), and the service goes on.
 
 ## Constants
+
+```go
+const DefaultEventQueue = 16
+```
+
+DefaultEventQueue is how many SYNCs wait at most for the handler of a [Consumer](#type-consumer) ([WithEventQueue](#func-witheventqueue)).
 
 ```go
 const MaxOverflow = 240
@@ -32,7 +38,9 @@ MaxOverflow is the largest synchronous counter overflow value (0x1019).
 
 ```go
 type Consumer struct {
-	// contains filtered or unexported fields
+
+	// the application's handler
+
 }
 ```
 
@@ -52,7 +60,7 @@ NewConsumer returns a SYNC consumer. Options: [WithLogger](#func-withlogger), [W
 func (c *Consumer) Close() error
 ```
 
-Close stops the consumer and waits for it. It removes the write hooks the consumer installed on the dictionary. It is safe to call more than once and from several goroutines; called from the handler it does not wait for the goroutine the handler runs on.
+Close stops the consumer and waits for it. It removes the write hooks the consumer installed on the dictionary. It is safe to call more than once and from several goroutines, and from the handler. It waits at most one second for the SYNCs queued for the handler.
 
 #### func (Consumer) InWindow
 
@@ -101,6 +109,12 @@ type ConsumerStats struct {
 	Received      uint64 `json:"received"`
 	LengthErrors  uint64 `json:"lengthErrors"`
 	CounterErrors uint64 `json:"counterErrors"` // counter not following the previous one: SYNC lost or duplicated
+	// EventsDropped counts SYNCs the handler did not get: dropped from its
+	// full queue, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers still running when Close stopped
+	// waiting for them.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -126,6 +140,9 @@ type Event struct {
 	// CiA 301 has the node signal it with EMCY 0x8240. It is only checked
 	// when the overflow value is known.
 	LengthError bool
+	// LostBefore counts the SYNCs received before this one that the
+	// handler did not get (its queue was full; [WithEventQueue]).
+	LostBefore uint64
 }
 ```
 
@@ -155,6 +172,14 @@ func WithDictionary(d *od.Dictionary) Option
 
 WithDictionary takes the parameters from a node's object dictionary and follows their changes: the COB-ID SYNC 0x1005 (bit 30: this node generates SYNC), the communication cycle period 0x1006 (µs), the synchronous window length 0x1007 (µs, consumer) and the synchronous counter overflow value 0x1019. It installs the write hooks CiA 301 requires: 0x1019 cannot change while the period is not 0 ([canopen.AbortDeviceState](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortDeviceState)) and accepts 0 and 2..240 only ([canopen.AbortInvalidValue](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortInvalidValue)); the CAN-ID of 0x1005 cannot change while the node generates SYNC ([canopen.AbortDeviceState](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortDeviceState)). Values wider than their object (possible only with a dictionary that declares them wider) are refused: a COB-ID write with [canopen.AbortInvalidValue](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortInvalidValue), at construction an error (unless an option overrides the value), and a later local change is ignored, as is a local change of 0x1019 to a value other than 0 and 2..240.
 
+#### func WithEventQueue
+
+```go
+func WithEventQueue(n int) Option
+```
+
+WithEventQueue sets how many SYNCs wait at most for the handler of a [Consumer](#type-consumer) (default DefaultEventQueue; a value below 1 is 1). A SYNC that finds the queue full replaces the oldest waiting one, which is counted (ConsumerStats.EventsDropped) and announced with the next one (Event.LostBefore).
+
 #### func WithFD
 
 ```go
@@ -169,7 +194,7 @@ WithFD selects CANopen FD (CiA 1301), which carries every protocol in CAN FD fra
 func WithHandler(h func(Event)) Option
 ```
 
-WithHandler calls h for every SYNC a [Consumer](#type-consumer) receives, on its goroutine, one call at a time; h must not block for long (synchronous PDOs are due, and no SYNC is received while it runs). It may call the consumer's methods, and [Consumer.Close](#func-consumer-close), which then does not wait for that goroutine. A handler that does not return normally is logged with its stack, and the next SYNC is delivered.
+WithHandler calls h for every SYNC a [Consumer](#type-consumer) receives, in order, one call at a time, on a goroutine of the consumer's own, never on the goroutine receiving the SYNCs, which goes on while it runs (the SYNCs wait in a bounded queue, [WithEventQueue](#func-witheventqueue); Event.WindowEnd still dates from the reception). It may call the consumer's methods, and [Consumer.Close](#func-consumer-close), which then returns at once. Close waits at most one second for the queued SYNCs; past it a handler still running is left running and counted (ConsumerStats.HandlerAbandoned). A handler that does not return normally is logged with its stack, and the next SYNC is delivered.
 
 #### func WithLogger
 

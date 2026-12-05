@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-canbus"
@@ -21,12 +22,13 @@ import (
 // iterations returns the number of chaos seeds: def, or
 // CANOPEN_CHAOS_ITERATIONS (make chaos).
 //
-// The seeds of a monkey test run in parallel (each on networks of its
-// own): a seed spends nearly all its time in Fastscan listening windows,
-// where silence is the "no" answer, not on the CPU. Serially, 500 seeds
-// of TestMonkeyAssignAll (about 9 s each before v0.7.2, 3.5 s since) and
-// of TestMonkeyFastscanList (about 4 s) took longer than the 60 minutes
-// of make chaos.
+// The seeds of a monkey test run in parallel, each on networks of its own
+// in a synctest bubble: a seed spends nearly all its time in Fastscan
+// listening windows, where silence is the "no" answer, and in a bubble
+// those take no wall-clock time and do not depend on the host's load. On
+// the wall clock, serially, 500 seeds of TestMonkeyAssignAll (about 3.5 s
+// each) and of TestMonkeyFastscanList (about 4 s) took longer than the
+// 60 minutes of make chaos.
 func iterations(def int) int {
 	if n, err := strconv.Atoi(os.Getenv("CANOPEN_CHAOS_ITERATIONS")); err == nil && n > 0 {
 		return n
@@ -92,53 +94,55 @@ func TestMonkeyAssignAll(t *testing.T) {
 	for _, seed := range seeds {
 		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
 			t.Parallel()
-			ctx := ctxT(t)
-			mb, sb, br := chaosNetwork(t, chaos.Config{Seed: seed, Drop: 0.08, Duplicate: 0.05}, 3)
-			m := startMaster(t, mb, WithTimeout(30*time.Millisecond), WithRetries(3), WithFastscanTimeout(6*time.Millisecond))
-			ss := slaves(t, seed, sb)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := ctxT(t)
+				mb, sb, br := chaosNetwork(t, chaos.Config{Seed: seed, Drop: 0.08, Duplicate: 0.05}, 3)
+				m := startMaster(t, mb, WithTimeout(30*time.Millisecond), WithRetries(3), WithFastscanTimeout(6*time.Millisecond))
+				ss := slaves(t, seed, sb)
 
-			assigned := map[Address]canopen.NodeID{}
-			first := canopen.NodeID(1)
-			for run := 0; run < 10 && len(assigned) < len(ss); run++ {
-				as, err := m.AssignAll(ctx, first, AssignFastscan(FastscanOptions{Retries: 2}))
-				for _, a := range as {
-					if _, dup := assigned[a.Address]; dup {
-						t.Fatalf("%v assigned twice", a.Address)
+				assigned := map[Address]canopen.NodeID{}
+				first := canopen.NodeID(1)
+				for run := 0; run < 10 && len(assigned) < len(ss); run++ {
+					as, err := m.AssignAll(ctx, first, AssignFastscan(FastscanOptions{Retries: 2}))
+					for _, a := range as {
+						if _, dup := assigned[a.Address]; dup {
+							t.Fatalf("%v assigned twice", a.Address)
+						}
+						assigned[a.Address] = a.NodeID
+						first = a.NodeID + 1
 					}
-					assigned[a.Address] = a.NodeID
-					first = a.NodeID + 1
+					if ae, ok := errors.AsType[*AssignError](err); ok {
+						first = ae.NodeID + 1 // possibly taken
+					}
+					if err != nil {
+						t.Logf("run %d: %v", run, err)
+					}
 				}
-				if ae, ok := errors.AsType[*AssignError](err); ok {
-					first = ae.NodeID + 1 // possibly taken
-				}
-				if err != nil {
-					t.Logf("run %d: %v", run, err)
-				}
-			}
-			// Let the last switch to waiting settle, then compare.
-			eventually(t, 2*time.Second, func() bool {
+				// Let the last switch to waiting settle, then compare.
+				eventually(t, 2*time.Second, func() bool {
+					for _, s := range ss {
+						if s.NodeID() == Unconfigured {
+							return false
+						}
+					}
+					return true
+				})
+				seen := map[canopen.NodeID]Address{}
 				for _, s := range ss {
-					if s.NodeID() == Unconfigured {
-						return false
+					if prev, dup := seen[s.NodeID()]; dup {
+						t.Fatalf("node-ID %d on %v and %v", s.NodeID(), prev, s.Address())
+					}
+					seen[s.NodeID()] = s.Address()
+					if id, ok := assigned[s.Address()]; ok && id != s.NodeID() {
+						t.Fatalf("%v reported %d, has %d", s.Address(), id, s.NodeID())
 					}
 				}
-				return true
+				st := br.Stats()
+				if st.Dropped == 0 {
+					t.Fatal("no faults injected")
+				}
+				t.Logf("bridge %+v, master %+v", st, m.Stats())
 			})
-			seen := map[canopen.NodeID]Address{}
-			for _, s := range ss {
-				if prev, dup := seen[s.NodeID()]; dup {
-					t.Fatalf("node-ID %d on %v and %v", s.NodeID(), prev, s.Address())
-				}
-				seen[s.NodeID()] = s.Address()
-				if id, ok := assigned[s.Address()]; ok && id != s.NodeID() {
-					t.Fatalf("%v reported %d, has %d", s.Address(), id, s.NodeID())
-				}
-			}
-			st := br.Stats()
-			if st.Dropped == 0 {
-				t.Fatal("no faults injected")
-			}
-			t.Logf("bridge %+v, master %+v", st, m.Stats())
 		})
 	}
 }
@@ -215,40 +219,41 @@ func filteredNetwork(t *testing.T, n int, drop func(f, request *canbus.Frame) bo
 // both slaves. The slave must leave the configuration state at the
 // restart.
 func TestAssignAllLostSelectionAck(t *testing.T) {
-	checkLeaks(t)
-	ack, answer := false, false
-	first := Address{Vendor: 1, Product: 2, Revision: 3, Serial: 4}
-	mb, sb := filteredNetwork(t, 2, func(f, req *canbus.Frame) bool {
-		selecting := Command(req.Data[0]) == CmdFastscan && req.Data[5] == 0 && Part(req.Data[6]) == PartSerial && Part(req.Data[7]) == PartVendor
-		switch {
-		case !ack && selecting && Command(f.Data[0]) == CmdIdentifySlave:
-			ack = true
-			return true
-		case ack && !answer && Command(f.Data[0]) == CmdInquireSerial && u32(f) == first.Serial:
-			answer = true
-			return true
+	synctest.Test(t, func(t *testing.T) {
+		ack, answer := false, false
+		first := Address{Vendor: 1, Product: 2, Revision: 3, Serial: 4}
+		mb, sb := filteredNetwork(t, 2, func(f, req *canbus.Frame) bool {
+			selecting := Command(req.Data[0]) == CmdFastscan && req.Data[5] == 0 && Part(req.Data[6]) == PartSerial && Part(req.Data[7]) == PartVendor
+			switch {
+			case !ack && selecting && Command(f.Data[0]) == CmdIdentifySlave:
+				ack = true
+				return true
+			case ack && !answer && Command(f.Data[0]) == CmdInquireSerial && u32(f) == first.Serial:
+				answer = true
+				return true
+			}
+			return false
+		})
+		m := startMaster(t, mb, WithTimeout(30*time.Millisecond), WithFastscanTimeout(6*time.Millisecond))
+		a := startSlave(t, sb[0], first, Unconfigured)
+		second := first
+		second.Serial = 5
+		b := startSlave(t, sb[1], second, Unconfigured)
+		as, err := m.AssignAll(ctxT(t), 1)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return false
+		if !ack || !answer {
+			t.Fatalf("frames lost: acknowledgement %v, answer %v", ack, answer)
+		}
+		if len(as) != 2 {
+			t.Fatalf("assignments %+v", as)
+		}
+		eventually(t, 2*time.Second, func() bool { return a.NodeID() != Unconfigured && b.NodeID() != Unconfigured })
+		if a.NodeID() == b.NodeID() {
+			t.Fatalf("both slaves have node-ID %d", a.NodeID())
+		}
 	})
-	m := startMaster(t, mb, WithTimeout(30*time.Millisecond), WithFastscanTimeout(6*time.Millisecond))
-	a := startSlave(t, sb[0], first, Unconfigured)
-	second := first
-	second.Serial = 5
-	b := startSlave(t, sb[1], second, Unconfigured)
-	as, err := m.AssignAll(ctxT(t), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ack || !answer {
-		t.Fatalf("frames lost: acknowledgement %v, answer %v", ack, answer)
-	}
-	if len(as) != 2 {
-		t.Fatalf("assignments %+v", as)
-	}
-	eventually(t, 2*time.Second, func() bool { return a.NodeID() != Unconfigured && b.NodeID() != Unconfigured })
-	if a.NodeID() == b.NodeID() {
-		t.Fatalf("both slaves have node-ID %d", a.NodeID())
-	}
 }
 
 // TestMonkeyFastscanList lists slaves through a lossy link: a lost frame
@@ -258,21 +263,23 @@ func TestMonkeyFastscanList(t *testing.T) {
 	for seed := int64(1); seed <= int64(iterations(1)); seed++ {
 		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
 			t.Parallel()
-			ctx := ctxT(t)
-			mb, sb, _ := chaosNetwork(t, chaos.Config{Seed: seed, Drop: 0.05, Duplicate: 0.05}, 2)
-			m := startMaster(t, mb, WithFastscanTimeout(6*time.Millisecond), WithFastscanRetries(2))
-			ss := slaves(t, seed+100, sb)
-			got, err := m.Fastscan(ctx, FastscanOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := addresses(ss)
-			for _, a := range got {
-				if !slices.Contains(want, a) {
-					t.Fatalf("invented %v (slaves %v)", a, want)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := ctxT(t)
+				mb, sb, _ := chaosNetwork(t, chaos.Config{Seed: seed, Drop: 0.05, Duplicate: 0.05}, 2)
+				m := startMaster(t, mb, WithFastscanTimeout(6*time.Millisecond), WithFastscanRetries(2))
+				ss := slaves(t, seed+100, sb)
+				got, err := m.Fastscan(ctx, FastscanOptions{})
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			t.Logf("found %d of %d, master %+v", len(got), len(want), m.Stats())
+				want := addresses(ss)
+				for _, a := range got {
+					if !slices.Contains(want, a) {
+						t.Fatalf("invented %v (slaves %v)", a, want)
+					}
+				}
+				t.Logf("found %d of %d, master %+v", len(got), len(want), m.Stats())
+			})
 		})
 	}
 }

@@ -318,22 +318,31 @@ func TestAuthorizerFailures(t *testing.T) {
 }
 
 func TestAuthorizerLateAfterClose(t *testing.T) {
-	entered := make(chan struct{})
+	entered, release := make(chan struct{}), make(chan struct{})
 	evs := make(chan Event, 8)
 	s, d, c := authPair(t, WithEvents(func(e Event) { evs <- e }), WithAuthorizer(func(ctx context.Context, _ Request) error {
 		close(entered)
 		<-ctx.Done()
+		<-release // still deciding when Close returns: abandoned
 		return nil
 	}))
 	effects := watch(d)
 	go func() { <-entered; _ = s.Close() }()
 	_ = c.Download(tctx(t), 3, idxU8, 0, []byte{5}, WithCallTimeout(300*time.Millisecond))
-	for e := range evs {
-		if e.Kind == EventDecided {
-			if !errors.Is(e.Err, canopen.ErrLateDecision) || e.Code != AbortTimeout {
+	// Close abandoned the decision (counted); the events after Close are
+	// not delivered, one delivered before it reports the late decision.
+	if got := s.Stats().Abandoned; got != 1 {
+		t.Fatalf("%d abandoned, want 1", got)
+	}
+	close(release) // the late allow
+	for quiet := false; !quiet; {
+		select {
+		case e := <-evs:
+			if e.Kind == EventDecided && (!errors.Is(e.Err, canopen.ErrLateDecision) || e.Code != AbortTimeout) {
 				t.Fatalf("event %+v", e)
 			}
-			break
+		case <-time.After(200 * time.Millisecond):
+			quiet = true
 		}
 	}
 	if effects.Load() != 0 {

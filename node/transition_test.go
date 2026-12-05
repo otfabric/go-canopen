@@ -356,9 +356,11 @@ func TestOperationalWithUnusablePDO(t *testing.T) {
 	n := startNode(t, ports[0], d, node.WithLogger(slog.New(recordLog{&logged})))
 	p := newStatePeer(t, ports[1], d)
 	waitState(t, n, canopen.StatePreOperational)
-	if _, ok := logged.Load("PDO configuration not usable, PDO inactive"); !ok {
-		t.Fatal("the unusable PDO configuration was not logged")
-	}
+	// Log records reach the handler on a goroutine of their own.
+	nettest.Eventually(t, 3*time.Second, "the unusable PDO configuration logged", func() bool {
+		_, ok := logged.Load("PDO configuration not usable, PDO inactive")
+		return ok
+	})
 	p.send(canopen.FuncNMT, byte(canopen.NMTStart), 5)
 	p.heartbeat(canopen.StateOperational)
 	if !p.applied(7, time.Second) {

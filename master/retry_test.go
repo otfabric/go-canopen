@@ -91,10 +91,18 @@ func TestManagerConfigTimeoutRetried(t *testing.T) {
 	if ev := r.rec.wait(t, "boot done", bootOK(5)); ev.Status != master.BootOK {
 		t.Fatalf("status %s", ev.Status)
 	}
+	// Each slow write happened and timed out, and the boot went on with
+	// the repeated write. Whether the repetition itself reached the
+	// hook by now is not asserted: the server may still be processing
+	// it after a late confirmation (LIMITATIONS.md), or a reset that
+	// follows the restore may have fenced it.
 	for i, n := range slow {
-		if n.Load() >= 0 {
+		if n.Load() > 0 {
 			t.Fatalf("slow write %d did not happen", i)
 		}
+	}
+	if st := r.m.Stats().SDO[5]; st.Timeouts < uint64(len(slow)) {
+		t.Fatalf("%d SDO timeouts, want at least %d (one per slow write): %+v", st.Timeouts, len(slow), st)
 	}
 	if v, _ := d5.GetUint(nettest.IdxParam, 0); v != 0x77 {
 		t.Fatalf("param %#x", v)

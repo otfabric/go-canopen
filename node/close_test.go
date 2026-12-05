@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/cia402"
 	"github.com/otfabric/go-canopen/emcy"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/nettest"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/nmt"
@@ -99,20 +100,13 @@ func TestNodeClosed(t *testing.T) {
 	}
 }
 
-// TestNodeEveryCloseWaits: while a handler of the node is running, no
-// Close returns, a second one no more than the first; all return when the
-// handler has returned. The handler is the state handler of a reset, so
-// Close also ends that reset: no boot-up message follows.
-func TestNodeEveryCloseWaits(t *testing.T) {
+// TestNodeCloseBoundsHandler: a handler of the node runs on a goroutine
+// of its own; while it runs every Close returns within the bound of the
+// handlers' queues (one second), counting the handler as abandoned. The
+// handler is the state handler of a reset: the reset does not wait for it.
+func TestNodeCloseBoundsHandler(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buses := testbus.Ports(t, 2)
-		sub, err := buses[1].Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{
-			canbus.ExactStandard(canopen.FuncHeartbeat + 5), canbus.ExactStandard(markerID),
-		}}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer sub.Close()
 		entered, held := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(held) })
 		defer release()
@@ -122,32 +116,30 @@ func TestNodeEveryCloseWaits(t *testing.T) {
 				<-held
 			}
 		}))
-		reset := make(chan error, 1)
-		go func() { reset <- n.Reset(context.Background(), nmt.ResetCommunication) }()
+		if err := n.Reset(context.Background(), nmt.ResetCommunication); err != nil {
+			t.Fatalf("Reset while the state handler runs: %v", err)
+		}
 		<-entered
 
 		const callers = 3
 		returned := make(chan struct{}, callers)
+		start := time.Now()
 		for range callers {
 			go func() {
 				_ = n.Close()
 				returned <- struct{}{}
 			}()
 		}
-		synctest.Wait()
-		if got := len(returned); got != 0 {
-			t.Fatalf("%d of %d Close calls returned while the handler was running", got, callers)
-		}
-		release()
 		for range callers {
 			<-returned
 		}
-		if err := <-reset; !errors.Is(err, canopen.ErrClosed) {
-			t.Errorf("Reset in progress at Close = %v, want ErrClosed", err)
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("Close returned after %v while the handler ran, want at most 1s", d)
 		}
-		if sent := sentBefore(t, buses[0], sub); len(sent) != 1 {
-			t.Errorf("error control frames sent: %v, want the boot-up message of Start only", sent)
+		if got := n.Stats().HandlerAbandoned; got != 1 {
+			t.Errorf("%d handlers abandoned, want 1", got)
 		}
+		release()
 	})
 }
 
@@ -221,15 +213,17 @@ func TestNodeHandlerClosesNode(t *testing.T) {
 		go func() { done <- n.Start() }()
 		select {
 		case err := <-done:
-			if !errors.Is(err, canopen.ErrClosed) {
-				t.Errorf("Start whose state handler closed the node = %v, want ErrClosed", err)
+			// The handler runs on a goroutine of its own: Start may end
+			// before it closes the node.
+			if err != nil && !errors.Is(err, canopen.ErrClosed) {
+				t.Errorf("Start whose state handler closes the node = %v, want nil or ErrClosed", err)
 			}
 		case <-nettest.Ctx(t).Done():
-			t.Fatal("Close called from the state handler of Start did not return")
+			t.Fatal("Start whose state handler closes the node did not return")
 		}
-		if err := n.Start(); !errors.Is(err, canopen.ErrClosed) {
-			t.Errorf("second Start = %v, want ErrClosed", err)
-		}
+		nettest.Eventually(t, 5*time.Second, "node closed by its state handler", func() bool {
+			return errors.Is(n.Start(), canopen.ErrClosed)
+		})
 	})
 }
 
@@ -322,12 +316,18 @@ func TestNodeHandlerDoesNotReturnNormally(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitState(t, n, canopen.StateStopped)
-	entries := log.String()
-	for _, want := range []string{"state handler", "heartbeat handler", "time handler", "drive error handler", "drive transition handler"} {
-		if !strings.Contains(entries, want+" of the application") {
-			t.Errorf("no log entry for the %s", want)
+	// The handlers run, and the library logs, on goroutines of their own.
+	wants := []string{"state handler", "heartbeat handler", "time handler", "drive error handler", "drive transition handler"}
+	nettest.Eventually(t, 5*time.Second, "the handlers' failures logged", func() bool {
+		callback.SettleLogs(time.Second)
+		for _, want := range wants {
+			if !strings.Contains(log.String(), want+" of the application") {
+				return false
+			}
 		}
-	}
+		return true
+	})
+	entries := log.String()
 	if !strings.Contains(entries, `msg="callback did not return normally"`) || !strings.Contains(entries, "stack=") {
 		t.Errorf("entries lack the message or the stack")
 	}
