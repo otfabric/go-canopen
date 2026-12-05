@@ -76,7 +76,8 @@ gets go-canbus v0.14.0's changes on its own subscriptions.
     the LSS master and slave read with `Ready` and `TryReceive`, one
     frame per value from `Ready` (go-canbus gives it another while
     frames remain), so their timers, wake-ups and `Close` are still seen
-    between frames. The USDO server and the LSS master and slave use
+    between frames. A value with nothing queued is a wake-up
+    without a frame. The USDO server and the LSS master and slave use
     `DropNewest`, unchanged. The NMT slave reads its `DropOldest`
     subscription with `Receive` and does not use `LostBefore`.
 - go-canbus v0.14.0's fixes: `Receive` returns a frame queued just

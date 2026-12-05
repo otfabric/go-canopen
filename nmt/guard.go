@@ -201,11 +201,9 @@ func (g *GuardMaster) run(ctx context.Context, sub *canbus.Subscription) {
 			g.tick(ctx, time.Now())
 		case <-sub.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := sub.TryReceive()
-			if !ok {
-				break
+			if f, ok := sub.TryReceive(); ok {
+				g.emit(g.receive(&f, time.Now()))
 			}
-			g.emit(g.receive(&f, time.Now()))
 		}
 	}
 }
@@ -527,11 +525,9 @@ func (r *GuardResponder) run(ctx context.Context, sub *canbus.Subscription) {
 			r.notes.emitAll(r.checkLife(ctx, time.Now()))
 		case <-sub.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := sub.TryReceive()
-			if !ok {
-				break
+			if f, ok := sub.TryReceive(); ok {
+				r.answer(ctx, &f)
 			}
-			r.answer(ctx, &f)
 		}
 	}
 }

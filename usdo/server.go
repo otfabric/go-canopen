@@ -447,12 +447,10 @@ func (s *Server) run(ctx context.Context, sub *canbus.Subscription) {
 		case <-timer.C:
 		case <-sub.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := sub.TryReceive()
-			if !ok {
-				break
-			}
-			for _, r := range s.handle(&f) {
-				s.send(ctx, r)
+			if f, ok := sub.TryReceive(); ok {
+				for _, r := range s.handle(&f) {
+					s.send(ctx, r)
+				}
 			}
 		case j := <-s.results:
 			for _, r := range s.finish(j) {

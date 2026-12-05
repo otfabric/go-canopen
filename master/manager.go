@@ -891,13 +891,11 @@ func waitEC(ctx context.Context, sub *canbus.Subscription, timeout time.Duration
 			return canopen.StateUnknown, canopen.ErrClosed
 		case <-sub.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := sub.TryReceive()
-			if !ok {
-				break
-			}
-			_, st, _, err := nmt.ParseErrorControl(&f)
-			if err == nil && accept(st) {
-				return st, nil
+			if f, ok := sub.TryReceive(); ok {
+				_, st, _, err := nmt.ParseErrorControl(&f)
+				if err == nil && accept(st) {
+					return st, nil
+				}
 			}
 		}
 	}

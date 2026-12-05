@@ -391,25 +391,23 @@ func (s *session) listenAt(window time.Duration, want Command, settle time.Durat
 			return out, first, nil
 		case <-s.sub.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := s.sub.TryReceive()
-			if !ok {
-				break
-			}
-			if !matchResponse(&f, want) {
-				s.m.count(func(st *MasterStats) { st.Unexpected++ })
-				continue
-			}
-			s.m.count(func(st *MasterStats) { st.Responses++ })
-			out = append(out, f)
-			if len(out) > 1 {
-				continue
-			}
-			first = time.Now()
-			if settle <= 0 {
-				return out, first, nil
-			}
-			if until := first.Add(settle); until.Before(end) {
-				t.Reset(time.Until(until)) // Go 1.23 timers: no stale expiry after Reset
+			if f, ok := s.sub.TryReceive(); ok {
+				if !matchResponse(&f, want) {
+					s.m.count(func(st *MasterStats) { st.Unexpected++ })
+					continue
+				}
+				s.m.count(func(st *MasterStats) { st.Responses++ })
+				out = append(out, f)
+				if len(out) > 1 {
+					continue
+				}
+				first = time.Now()
+				if settle <= 0 {
+					return out, first, nil
+				}
+				if until := first.Add(settle); until.Before(end) {
+					t.Reset(time.Until(until)) // Go 1.23 timers: no stale expiry after Reset
+				}
 			}
 		}
 	}

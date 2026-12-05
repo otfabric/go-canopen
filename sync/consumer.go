@@ -203,15 +203,13 @@ func (c *Consumer) run(ctx context.Context, sub *canbus.Subscription, cob canope
 			sub, cob = nsub, ncob
 		case <-sub.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := sub.TryReceive()
-			if !ok {
-				break
-			}
-			if e, ok := c.receive(&f, cob); ok {
-				if c.inline {
-					c.cfg.handler(e)
-				} else if c.q != nil {
-					c.q.Push(e)
+			if f, ok := sub.TryReceive(); ok {
+				if e, ok := c.receive(&f, cob); ok {
+					if c.inline {
+						c.cfg.handler(e)
+					} else if c.q != nil {
+						c.q.Push(e)
+					}
 				}
 			}
 		}

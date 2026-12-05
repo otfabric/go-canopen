@@ -279,20 +279,18 @@ func (l *Listener) run(s *canbus.Subscription) {
 			return
 		case <-s.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := s.TryReceive()
-			if !ok {
-				break
-			}
-			l.lost.Add(f.LostBefore)
-			vals, err := l.dec.Decode(f.Payload())
-			if err != nil {
-				l.errors.Add(1)
-				l.log.Debug("decode PDO", "cob-id", l.cob, "err", err)
-				continue
-			}
-			l.received.Add(1)
-			if l.q != nil {
-				l.q.Push(listened{f: f, vals: vals})
+			if f, ok := s.TryReceive(); ok {
+				l.lost.Add(f.LostBefore)
+				vals, err := l.dec.Decode(f.Payload())
+				if err != nil {
+					l.errors.Add(1)
+					l.log.Debug("decode PDO", "cob-id", l.cob, "err", err)
+					continue
+				}
+				l.received.Add(1)
+				if l.q != nil {
+					l.q.Push(listened{f: f, vals: vals})
+				}
 			}
 		}
 	}

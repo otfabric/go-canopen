@@ -370,11 +370,9 @@ func (c *HeartbeatConsumer) run(ctx context.Context, sub *canbus.Subscription) {
 			return
 		case <-sub.Ready():
 			// One frame per wake-up: Ready has another while frames remain.
-			f, ok := sub.TryReceive()
-			if !ok {
-				break
+			if f, ok := sub.TryReceive(); ok {
+				c.emit(c.receive(&f, received(&f, time.Now())))
 			}
-			c.emit(c.receive(&f, received(&f, time.Now())))
 		}
 	}
 }
