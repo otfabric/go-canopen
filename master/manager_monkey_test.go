@@ -92,9 +92,9 @@ func monkeyBoot(t *testing.T, cfg chaos.Config) {
 	if v, _ := d5.GetUint(od.IndexProducerHeartbeat, 0); v != 20 {
 		t.Fatalf("heartbeat %d", v)
 	}
-	if r.m.Node().State() != canopen.StateOperational {
-		t.Fatalf("master %s", r.m.Node().State())
-	}
+	// EventNetworkBootDone reports the end of the network boot-up; the
+	// manager enters Operational after it, so the event may arrive first.
+	waitState(t, r.m.Node(), canopen.StateOperational)
 	t.Logf("chaos %+v", br.Stats())
 }
 
