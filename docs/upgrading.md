@@ -6,7 +6,7 @@ application. RELEASE.md lists every change.
 ## To v0.10.0
 
 No exported identifier is removed or changed (gorelease against v0.9.0
-reports additions only). go-canopen now requires go-canbus v0.12.0. The
+reports additions only). go-canopen v0.10.0 moved to go-canbus v0.12.0. The
 changes below are changes of behaviour: the application's code no
 longer runs on, or holds up, the goroutines that receive frames,
 supervise other nodes or keep time, and `Close` no longer waits without

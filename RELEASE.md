@@ -5,6 +5,51 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.10.2
+
+**Date:** 2026-12-05
+**Previous release:** v0.10.1
+
+### Summary
+
+Built on go-canbus v0.13.0 (was v0.12.0). No exported identifier is
+added, removed or changed, and no go-canopen code changes: what changes
+is go-canbus's behaviour, assessed below for go-canopen.
+
+### Changed
+
+- go-canbus v0.12.0 → v0.13.0 (go-canbus RELEASE.md, v0.13.0). Its seven
+  `### Breaking` entries, for go-canopen:
+  - A panic in an application `Transport`'s `Receive`, `ReceiveAny` or
+    `Drops`, or in a method of the error `Receive` returned, ends the bus
+    with an error instead of the process; a `runtime.Goexit` in such a
+    method is a failed receive and the reader goes on. go-canopen takes
+    the bus from the application (`canopen.Bus`) and implements no
+    transport: its services see the subscriptions end, as after any end
+    of the bus, and return the bus's error.
+  - `WithCloseTimeout` refuses more than `MaxCloseTimeout` (1 minute).
+    go-canopen does not call it.
+  - slcan's `Close` calls the device's `SetWriteDeadline` within its
+    bound. go-canopen opens no device.
+  - Under `DropOldest`, the receive methods announce the frames a full
+    queue discarded on the frame that follows them, not one frame later;
+    the total is unchanged. go-canopen reads one `DropOldest`
+    subscription with `Receive` and uses `LostBefore`: the EMCY consumer.
+    Its `Event.LostBefore` now counts the emergency messages lost on the
+    event directly after the gap, as documented; `ConsumerStats.Dropped`
+    counts as before. The NMT slave reads its `DropOldest` subscription
+    with `Receive` but does not use `LostBefore`. The RPDO, MPDO, SYNC,
+    TIME, heartbeat and node-guarding consumers, the PDO listener and the
+    master's error-control monitor read through `Frames()`, whose frames are
+    unchanged (go-canbus RELEASE.md, v0.13.0, fifth entry). The SDO, USDO
+    and LSS subscriptions are `DropNewest`, unchanged.
+  - The two `isotp` entries (reception ends on an announced loss; `Close`
+    ends `FlowControlDelay`): go-canopen does not use `isotp`.
+  - `Stats.AbandonedTotal` is added beside `Stats.Abandoned` (canbus,
+    isotp). go-canopen reads neither.
+
+---
+
 ## v0.10.1
 
 **Date:** 2026-12-05
