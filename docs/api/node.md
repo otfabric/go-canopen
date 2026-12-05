@@ -32,6 +32,8 @@ As CiA 301 table 79 requires: in Pre-operational the SDO server answers and the 
 
 The node switches its services before its NMT slave takes a new state (nmt.WithTransitionHandler), and the slave makes one transition at a time: what reports the state ([Node.State](#func-node-state), the heartbeat, node guarding, the handler of [WithStateHandler](#func-withstatehandler)) is never ahead of the services. Once the node reports Operational its PDOs run (a master that sends process data on the Operational heartbeat loses none), and once it reports any other state they have stopped; while a transition runs, the node reports the state it leaves (CiA 301 v4.0.2 9.4.2.2.3: "Transitioning to OPERATIONAL creates all PDOs"). A [Node.SetState](#func-node-setstate) returns once the state and its services switched. Enabling the PDOs cannot fail: a PDO whose configuration is not usable (its mapping refers to an object the dictionary lacks, for example) is inactive, logged when the configuration is read ("PDO configuration not usable, PDO inactive"), and the node enters Operational with the PDOs that are usable, as CiA 301 has a PDO that is not valid not exist.
 
+At boot-up the node has two states for a moment. [Node.State](#func-node-state) reports Pre-operational from the moment the node's servers answer, just before the boot-up message, while the NMT slave (nmt.Slave.State), the heartbeat and the node guarding responder follow the boot-up message: they report Initialising until it was sent, so the boot-up message is the first error control message of the node. A master that answers the boot-up message at once (program control, configuration) is served in Pre-operational. EMCY, SYNC and TIME messages, and [Stats](#type-stats).State, follow the NMT slave.
+
 #### Resets {#hdr-Resets}
 
 After an NMT reset the services continue with the restored dictionary: they follow the restored values like any other change (PDO COB-IDs, heartbeat period...), the heartbeat producer and the guarding responder take the new node-ID, the heartbeat consumer restarts its supervision (each node supervised by 0x1016 waits for its first heartbeat again), and the SDO server is renewed on the COB-IDs of 0x1200 (its counters restart). The error state restarts as well: the active errors and the history are cleared without an emergency message (the boot-up message tells the network about the reset); errors whose cause persists must be raised again. The drive of [WithDrive](#func-withdrive) does so for a drive fault after the boot-up.
@@ -152,6 +154,14 @@ type Node struct {
 	// stMu serialises the enabling and disabling of the services for the
 	// NMT state; applied is the state they were last switched to, the
 	// state the slave takes (or took) in its transition (stMu).
+
+	// svc is the NMT state the node's services act in, the state State
+	// reports: Pre-operational from the moment the servers answer, just
+	// before the boot-up message, and the state of each later transition
+	// once the services were switched to it. serving is the state the
+	// servers are switched to, set before they are: the services that
+	// check the state of a request (the program device) read it, so a
+	// server enabled for a state never serves in an older one.
 
 	// guards srv, stop, deferred and unhook
 
@@ -361,7 +371,7 @@ Start starts the services, sends the boot-up message and enters Pre-operational.
 func (n *Node) State() canopen.NMTState
 ```
 
-State returns the NMT state.
+State returns the NMT state the node's services act in. It is Pre-operational from the moment the node's servers answer, just before the boot-up message, while the NMT slave (nmt.Slave.State), the heartbeat and the node guarding responder follow the boot-up message: they report Initialising until it was sent. In each later transition State takes the new state once the services were switched to it, and the slave right after. A boot-up message that cannot be sent leaves the slave Initialising while State reports Pre-operational, the state the servers answer in.
 
 #### func (Node) Stats
 
@@ -571,8 +581,10 @@ WithoutHeartbeatConsumer leaves out the heartbeat consumer even when the diction
 
 ```go
 type Stats struct {
-	NodeID canopen.NodeID   `json:"nodeId"`
-	State  canopen.NMTState `json:"state"`
+	NodeID canopen.NodeID `json:"nodeId"`
+	// State is the NMT slave's state, the one the heartbeat reports; at
+	// boot-up it follows the boot-up message, which [Node.State] precedes.
+	State canopen.NMTState `json:"state"`
 	// Resets counts NMT resets (node and communication).
 	Resets uint64 `json:"resets"`
 	// Suppressed counts EMCY, SYNC and TIME messages not sent because

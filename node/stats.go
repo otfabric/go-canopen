@@ -19,8 +19,10 @@ import (
 // Stats is a snapshot of the counters of a [Node] and its services.
 // Services the dictionary does not configure report zero counters.
 type Stats struct {
-	NodeID canopen.NodeID   `json:"nodeId"`
-	State  canopen.NMTState `json:"state"`
+	NodeID canopen.NodeID `json:"nodeId"`
+	// State is the NMT slave's state, the one the heartbeat reports; at
+	// boot-up it follows the boot-up message, which [Node.State] precedes.
+	State canopen.NMTState `json:"state"`
 	// Resets counts NMT resets (node and communication).
 	Resets uint64 `json:"resets"`
 	// Suppressed counts EMCY, SYNC and TIME messages not sent because

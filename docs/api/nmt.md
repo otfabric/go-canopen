@@ -986,7 +986,7 @@ Start subscribes to NMT commands, sends the boot-up message and enters Pre-opera
 func (s *Slave) State() canopen.NMTState
 ```
 
-State returns the current NMT state.
+State returns the current NMT state, the state the heartbeat and the node guarding responder report. It follows the boot-up message: the slave is Initialising until the boot-up message was sent, and takes Pre-operational after it. The services the boot-up handler enables ([WithBootUpHandler](#func-withbootuphandler)) answer just before the boot-up message; a node that serves requests in that moment keeps their state itself (the node package's Node.State reports Pre-operational from then on).
 
 #### func (Slave) Stats
 

@@ -4,11 +4,15 @@ Release notes with details are in [RELEASE.md](RELEASE.md).
 
 ## v0.10.1 (2026-12-05)
 
-Reliability fix: an SDO block whose first segment was lost is sent again
-instead of being skipped. Behaviour change in block transfers without an
-indicated size and without the CRC: a lost acknowledgement ends in a
-timeout instead of recovering, and a lost block can no longer be skipped
-silently; indicate the size or enable the CRC (RELEASE.md, "Breaking").
+Reliability fixes: an SDO block whose first segment was lost is sent
+again instead of being skipped. Behaviour change in block transfers
+without an indicated size and without the CRC: a lost acknowledgement
+ends in a timeout instead of recovering, and a lost block can no longer
+be skipped silently; indicate the size or enable the CRC (RELEASE.md,
+"Breaking"). A node serves program control received just before its
+boot-up message was sent in Pre-operational; `Node.State` reports
+Pre-operational from that moment, while `nmt.Slave.State` and the
+heartbeat follow the boot-up message.
 
 ## v0.10.0 (2026-12-05)
 
