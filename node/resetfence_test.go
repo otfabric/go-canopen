@@ -12,7 +12,9 @@ import (
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/nettest"
 	"github.com/otfabric/go-canopen/internal/testbus"
+	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/node"
+	"github.com/otfabric/go-canopen/sdo"
 )
 
 // TestNoSDOAnswerAfterResetCommand: an SDO request that arrives right
@@ -176,5 +178,117 @@ func TestNoSDOAnswerAfterStopCommand(t *testing.T) {
 	waitState(t, n, canopen.StatePreOperational)
 	for !answer() {
 		send(0x605, 0x40, 0x00, 0x10, 0x00, 0, 0, 0, 0)
+	}
+}
+
+// nmtOnly reports whether a subscription made with opts receives NMT
+// commands (COB-ID 0) and no SDO request to node 5: the NMT slave's. It
+// subscribes on a bus of its own, so the node's bus sees nothing.
+func nmtOnly(t *testing.T, opts []canbus.SubscribeOption) bool {
+	t.Helper()
+	ports := testbus.Ports(t, 2)
+	sub, err := ports[0].Subscribe(opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	ctx := nettest.Ctx(t)
+	// The request first: frames of one sender arrive in order.
+	for _, id := range []canbus.ID{0x605, 0x000} {
+		f, err := canbus.NewStandard(id, []byte{byte(canopen.NMTEnterPreOperational), 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ports[1].Send(ctx, &f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	f, err := sub.Receive(rctx)
+	return err == nil && f.ID == 0x000
+}
+
+// resetAtNMTSubscribe is a bus that, when the node's NMT slave subscribes,
+// first has a reset communication of all nodes delivered: the reset
+// reaches every subscription made before the slave's, and the slave
+// misses it.
+type resetAtNMTSubscribe struct {
+	t        *testing.T
+	bus      *canbus.Bus // the node's
+	peer     *canbus.Bus
+	observer *canbus.Subscription // on bus, made before the node's
+	injected bool
+}
+
+func (b *resetAtNMTSubscribe) Send(ctx context.Context, f *canbus.Frame) error {
+	return b.bus.Send(ctx, f)
+}
+
+func (b *resetAtNMTSubscribe) Subscribe(opts ...canbus.SubscribeOption) (*canbus.Subscription, error) {
+	if !b.injected && nmtOnly(b.t, opts) {
+		b.injected = true
+		ctx := nettest.Ctx(b.t)
+		f := nmt.CommandFrame(canopen.BroadcastNodeID, canopen.NMTResetCommunication)
+		if err := b.peer.Send(ctx, &f); err != nil {
+			return nil, err
+		}
+		// The bus delivered it to every subscription it has.
+		for {
+			g, err := b.observer.Receive(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if g.ID == 0 {
+				break
+			}
+		}
+	}
+	return b.bus.Subscribe(opts...)
+}
+
+// TestResetBeforeNMTSlaveRuns: an NMT reset that reaches the node during
+// Start, before its NMT slave receives commands, is not executed (the
+// node is Initialising) and must not disable the SDO server either: the
+// node answers SDO requests after its boot-up message. A reset after the
+// boot-up still fences the server and resets the node. Regression: the
+// SDO server subscribed to the NMT commands before the NMT slave, took
+// such a reset for its own and ignored every request until the next
+// reset; a CiA 302 master then waited for the slave without end.
+func TestResetBeforeNMTSlaveRuns(t *testing.T) {
+	ports := testbus.Ports(t, 2)
+	observer, err := ports[0].Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{canbus.ExactStandard(0)}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	bus := &resetAtNMTSubscribe{t: t, bus: ports[0], peer: ports[1], observer: observer}
+	n := startNode(t, bus, nettest.Dict(t, 5, nil))
+	if !bus.injected {
+		t.Fatal("the NMT slave's subscription was not found")
+	}
+	c, err := sdo.NewClient(ports[1], 5, sdo.WithTimeout(500*time.Millisecond), sdo.WithRetries(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := nettest.Ctx(t)
+	if _, err := c.Upload(ctx, 0x1000, 0); err != nil {
+		t.Fatalf("upload after the boot-up: %v (SDO %+v)", err, n.Stats().SDO)
+	}
+	if st := n.Stats(); st.Resets != 0 || st.NMT.Commands != 0 {
+		t.Fatalf("the reset before the boot-up was executed: %+v %+v", st.Resets, st.NMT)
+	}
+
+	// A reset after the boot-up: executed, and the node answers again
+	// with the server it starts after the reset.
+	f := nmt.CommandFrame(canopen.BroadcastNodeID, canopen.NMTResetCommunication)
+	if err := ports[1].Send(ctx, &f); err != nil {
+		t.Fatal(err)
+	}
+	nettest.Eventually(t, 5*time.Second, "reset", func() bool { return n.Stats().Resets == 1 })
+	waitState(t, n, canopen.StatePreOperational)
+	if _, err := c.Upload(ctx, 0x1000, 0); err != nil {
+		t.Fatalf("upload after the reset: %v", err)
 	}
 }

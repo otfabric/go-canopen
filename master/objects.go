@@ -40,7 +40,9 @@ const (
 	IndexExpectedRevision     uint16 = 0x1F87
 	IndexExpectedSerialNumber uint16 = 0x1F88
 	// IndexBootTime is the time (UNSIGNED32, ms) the manager waits for the
-	// mandatory slaves to boot; 0 waits without limit.
+	// mandatory slaves to boot; 0 waits without limit: until they boot, or
+	// the context of BootNetwork, a newer network boot-up or Close ends the
+	// network boot-up.
 	IndexBootTime uint16 = 0x1F89
 	// IndexRestoreConfiguration is, for each node with the restore bit
 	// of its assignment, the sub-index of the node's 0x1011 the manager

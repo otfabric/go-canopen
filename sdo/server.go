@@ -82,6 +82,7 @@ type Server struct {
 	c2s, s2c canopen.COBID
 	sub      *canbus.Subscription
 	cancel   context.CancelFunc
+	lctx     context.Context // the server's context, until it listens (WithFenced: at Fence)
 	done     chan struct{}
 	runID    atomic.Uint64 // identifier of the server goroutine
 }
@@ -141,6 +142,10 @@ func (s *Server) resolveCOBIDs() (canopen.COBID, canopen.COBID, error) {
 // and 2, or 0x600/0x580 + the dictionary's node-ID), subscribes to
 // requests and starts serving. Once it returns no request is missed. The
 // COB-IDs are read once: restart the server after changing them.
+//
+// A server started fenced ([WithFenced]) answers nothing until [Server.Fence]
+// and subscribes only then: with [WithResetFence] it observes no NMT
+// command received before the fence (see there).
 func (s *Server) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -157,7 +162,25 @@ func (s *Server) Start() error {
 	if !c2s.Valid() || !s2c.Valid() {
 		return fmt.Errorf("sdo: SDO server COB-IDs %s / %s are not valid", c2s, s2c)
 	}
-	filters := []canbus.Filter{c2s.Filter()}
+	s.c2s, s.s2c = c2s, s2c
+	ctx, cancel := context.WithCancel(context.Background())
+	if s.cfg.fenced && s.since.Load() == 0 {
+		s.since.Store(math.MaxInt64) // until Fence
+		s.lctx, s.cancel, s.started = ctx, cancel, true
+		return nil
+	}
+	if err := s.listen(ctx); err != nil {
+		cancel()
+		return err
+	}
+	s.cancel, s.started = cancel, true
+	return nil
+}
+
+// listen subscribes to the requests (and with WithResetFence to the NMT
+// commands) and starts the server's goroutine. s.mu is held.
+func (s *Server) listen(ctx context.Context) error {
+	filters := []canbus.Filter{s.c2s.Filter()}
 	if s.cfg.resetNode != 0 {
 		filters = append(filters, canbus.ExactStandard(canopen.FuncNMT))
 	}
@@ -165,15 +188,10 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("sdo: subscribe: %w", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.c2s, s.s2c, s.sub, s.cancel = c2s, s2c, sub, cancel
+	s.sub, s.lctx = sub, nil
 	s.done = make(chan struct{})
-	if s.cfg.fenced && s.since.Load() == 0 {
-		s.since.Store(math.MaxInt64) // until Fence
-	}
-	s.started = true
 	go s.run(ctx)
-	s.log.Debug("sdo: server started", "rx", c2s, "tx", s2c)
+	s.log.Debug("sdo: server started", "rx", s.c2s, "tx", s.s2c)
 	return nil
 }
 
@@ -187,13 +205,17 @@ func (s *Server) Start() error {
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
-	started := s.started
+	started, sub := s.started, s.sub
 	s.mu.Unlock()
 	if !started {
 		return nil
 	}
 	s.cancel()
-	_ = s.sub.Close()
+	if sub == nil {
+		// Started fenced and never fenced: no goroutine runs.
+		return nil
+	}
+	_ = sub.Close()
 	if id := goid.ID(); id == 0 || s.runID.Load() != id {
 		<-s.done
 	}
@@ -205,7 +227,20 @@ func (s *Server) Close() error {
 // handled). Package node fences its SDO server just before the boot-up
 // message: a request that arrived while the node was Initialising is not
 // answered, one sent in reaction to the boot-up message is.
-func (s *Server) Fence() { s.since.Store(time.Now().UnixNano()) }
+//
+// A server started fenced ([WithFenced]) subscribes here; a failed
+// subscription (the bus is closed) is logged, and the server answers
+// nothing.
+func (s *Server) Fence() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started && !s.closed && s.sub == nil {
+		if err := s.listen(s.lctx); err != nil {
+			s.log.Warn("sdo: server not started", "error", err)
+		}
+	}
+	s.since.Store(time.Now().UnixNano())
+}
 
 // SetEnabled enables (the default) or disables the server. A disabled
 // server ignores requests and drops a transfer in progress without an
