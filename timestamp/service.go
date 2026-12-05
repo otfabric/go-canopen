@@ -465,7 +465,12 @@ func (c *Consumer) run(ctx context.Context, sub *canbus.Subscription, cob canope
 			}
 			_ = sub.Close()
 			sub, cob = nsub, ncob
-		case f := <-sub.Frames():
+		case <-sub.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			f, ok := sub.TryReceive()
+			if !ok {
+				break
+			}
 			if e, ok := c.receive(&f); ok {
 				switch {
 				case c.q != nil:

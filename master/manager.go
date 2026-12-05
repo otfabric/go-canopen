@@ -889,7 +889,12 @@ func waitEC(ctx context.Context, sub *canbus.Subscription, timeout time.Duration
 			return canopen.StateUnknown, fmt.Errorf("%w: no error control message within %v", canopen.ErrTimeout, timeout)
 		case <-sub.Done():
 			return canopen.StateUnknown, canopen.ErrClosed
-		case f := <-sub.Frames():
+		case <-sub.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			f, ok := sub.TryReceive()
+			if !ok {
+				break
+			}
 			_, st, _, err := nmt.ParseErrorControl(&f)
 			if err == nil && accept(st) {
 				return st, nil

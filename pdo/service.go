@@ -265,10 +265,9 @@ func (b *base) wait(t *time.Timer, at time.Time) (f canbus.Frame, got, stop bool
 	b.mu.Lock()
 	sub := b.sub
 	b.mu.Unlock()
-	var frames <-chan canbus.Frame
-	var subDone <-chan struct{}
+	var ready, subDone <-chan struct{}
 	if sub != nil {
-		frames, subDone = sub.Frames(), sub.Done()
+		ready, subDone = sub.Ready(), sub.Done()
 	}
 	var tc <-chan time.Time
 	if !at.IsZero() {
@@ -286,8 +285,12 @@ func (b *base) wait(t *time.Timer, at time.Time) (f canbus.Frame, got, stop bool
 		return f, false, true
 	case <-b.wake:
 	case <-tc:
-	case f = <-frames:
-		return f, true, false
+	case <-ready:
+		// One frame per wake-up: Ready has another while frames remain.
+		var ok bool
+		if f, ok = sub.TryReceive(); ok {
+			return f, true, false
+		}
 	case <-subDone:
 		b.mu.Lock()
 		swapped := b.sub != sub

@@ -391,7 +391,11 @@ func TestNetworkBootResetsBounded(t *testing.T) {
 			select {
 			case <-sub.Done():
 				return
-			case f := <-sub.Frames():
+			case <-sub.Ready():
+				f, ok := sub.TryReceive()
+				if !ok {
+					break
+				}
 				if f.ID == 0 && f.Len == 2 && f.Data[0] == byte(canopen.NMTResetCommunication) && f.Data[1] == 0 {
 					boots.Add(1)
 				}
@@ -469,7 +473,11 @@ func TestBootNetworkSupersededCancel(t *testing.T) {
 			select {
 			case <-sub.Done():
 				return
-			case f := <-sub.Frames():
+			case <-sub.Ready():
+				f, ok := sub.TryReceive()
+				if !ok {
+					break
+				}
 				if f.ID == 0 && f.Len == 2 && f.Data[0] == byte(canopen.NMTResetCommunication) && f.Data[1] == 0 {
 					boots.Add(1)
 				}

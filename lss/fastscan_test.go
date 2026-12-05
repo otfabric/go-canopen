@@ -262,7 +262,11 @@ func responder(t *testing.T, bus *canbus.Bus, reply func(f canbus.Frame) (canbus
 			select {
 			case <-sub.Done():
 				return
-			case f := <-sub.Frames():
+			case <-sub.Ready():
+				f, ok := sub.TryReceive()
+				if !ok {
+					break
+				}
 				if r, ok := reply(f); ok {
 					_ = bus.Send(context.Background(), &r)
 				}

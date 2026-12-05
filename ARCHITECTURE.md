@@ -187,6 +187,11 @@ Every long-running service follows one pattern:
   delivered frame (`Frame.LostBefore`: `RPDOStats.Dropped`,
   `emcy.ConsumerStats.Dropped`, `mpdo.ConsumerStats.Lost`,
   `pdo.ListenerStats.Lost`, and the events' `LostBefore`).
+- The service goroutines read their subscriptions with `Receive` (EMCY
+  consumer, NMT slave) or, in a select loop beside timers and wake-ups,
+  with `Ready` and `TryReceive`, one frame per value from `Ready` (go-canbus
+  v0.14.0; `Frames` is deprecated there). Either way a loss is announced
+  on the frame that follows it.
 - The services with one goroutine share their Start/Close state
   (`internal/lifecycle`).
 - `Stats()` returns a JSON-taggable snapshot of counters

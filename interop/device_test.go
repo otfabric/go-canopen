@@ -6,6 +6,7 @@ package interop
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -46,7 +47,11 @@ func newSpy(t *testing.T, ifc string) *spy {
 	}
 	s := &spy{}
 	go func() {
-		for f := range sub.Frames() {
+		for {
+			f, err := sub.Receive(context.Background())
+			if err != nil {
+				return
+			}
 			s.mu.Lock()
 			s.frames = append(s.frames, f)
 			s.mu.Unlock()

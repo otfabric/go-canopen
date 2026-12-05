@@ -277,7 +277,12 @@ func (l *Listener) run(s *canbus.Subscription) {
 			return
 		case <-s.Done():
 			return
-		case f := <-s.Frames():
+		case <-s.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			f, ok := s.TryReceive()
+			if !ok {
+				break
+			}
 			l.lost.Add(f.LostBefore)
 			vals, err := l.dec.Decode(f.Payload())
 			if err != nil {

@@ -358,12 +358,10 @@ func (s *session) send(fs ...canbus.Frame) error {
 // to earlier requests).
 func (s *session) drain() {
 	for {
-		select {
-		case <-s.sub.Frames():
-			s.m.count(func(st *MasterStats) { st.Unexpected++ })
-		default:
+		if _, ok := s.sub.TryReceive(); !ok {
 			return
 		}
+		s.m.count(func(st *MasterStats) { st.Unexpected++ })
 	}
 }
 
@@ -391,7 +389,12 @@ func (s *session) listenAt(window time.Duration, want Command, settle time.Durat
 			return out, first, canopen.ErrClosed
 		case <-t.C:
 			return out, first, nil
-		case f := <-s.sub.Frames():
+		case <-s.sub.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			f, ok := s.sub.TryReceive()
+			if !ok {
+				break
+			}
 			if !matchResponse(&f, want) {
 				s.m.count(func(st *MasterStats) { st.Unexpected++ })
 				continue
