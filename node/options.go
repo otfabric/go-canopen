@@ -41,10 +41,47 @@ type config struct {
 	emcyOpts  []emcy.Option
 	nmtAuth   nmt.Authorizer
 	onCommand func(nmt.CommandEvent)
+	queue     int
+	storeTO   time.Duration // a store transaction
+	resetTO   time.Duration // the store's part of an NMT reset
+}
+
+// DefaultStoreTimeout and DefaultResetStoreTimeout are the bounds of
+// [WithStoreTimeouts].
+const (
+	DefaultStoreTimeout      = 5 * time.Second
+	DefaultResetStoreTimeout = 500 * time.Millisecond
+)
+
+// WithEventQueue sets how many events wait at most for each handler of
+// the application (default [DefaultEventQueue]; a value below 1 is 1). An
+// event that finds the queue full replaces the oldest waiting one, which
+// is counted ([Stats.EventsDropped]) and announced with the next event
+// (the LostBefore field of the events that have one).
+func WithEventQueue(n int) Option {
+	return func(c *config) { c.queue = max(n, 1) }
+}
+
+// WithStoreTimeouts bounds the calls of the store of [WithStore]:
+// transaction bounds a save, a restore of the defaults and the LSS store
+// (default [DefaultStoreTimeout]), reset the load of the stored
+// parameters in an NMT reset, the wait for a transaction in progress
+// included (default [DefaultResetStoreTimeout]). A value that is not
+// positive keeps the default. See [WithStore] for what happens past a
+// bound.
+func WithStoreTimeouts(transaction, reset time.Duration) Option {
+	return func(c *config) {
+		if transaction > 0 {
+			c.storeTO = transaction
+		}
+		if reset > 0 {
+			c.resetTO = reset
+		}
+	}
 }
 
 func newConfig(opts []Option) config {
-	c := config{log: slog.New(slog.DiscardHandler)}
+	c := config{log: slog.New(slog.DiscardHandler), storeTO: DefaultStoreTimeout, resetTO: DefaultResetStoreTimeout}
 	for _, o := range opts {
 		o(&c)
 	}
@@ -64,32 +101,36 @@ func WithLogger(l *slog.Logger) Option {
 
 // WithStateHandler calls h after every NMT state change of the node, once
 // the node's services have been enabled or disabled for the state the
-// node is in. It runs on the goroutine that changed the state (the NMT
-// slave's for an NMT command; the heartbeat consumer's or the guarding
-// responder's for the error behaviour of 0x1029; the caller's for Start,
-// [Node.SetState] and [Node.Reset]) and must not block for long. Changes
-// made by different goroutines call it concurrently, in either order:
-// read [Node.State] for the state that holds.
+// node is in.
 //
-// Like every handler of the node, it may call the node's methods other
-// than [Node.Reset], and [Node.Close] (see there). A handler that does
+// Like every handler of the application the node calls, it runs on a
+// goroutine of the node's own, one event at a time and in order, never
+// on a goroutine of the node's services: the services go on while it
+// runs. The events wait in a bounded queue ([WithEventQueue]); an event
+// that finds it full replaces the oldest waiting one, and the next event
+// the handler gets counts it (StateChange.LostBefore). The state may
+// have changed again by the time the handler runs: read [Node.State] for
+// the state that holds. A handler may call the node's methods, and
+// [Node.Close], which then waits at most one second for the other
+// handlers and does not wait for the calling one. A handler that does
 // not return normally is logged with its stack ("callback did not return
-// normally") and the node goes on.
+// normally") and the next event is delivered.
 func WithStateHandler(h func(nmt.StateChange)) Option {
 	return func(c *config) { c.onState = h }
 }
 
 // WithHeartbeatHandler calls h with every event of the node's heartbeat
 // consumer (0x1016): boot-ups, state changes, losses and resumptions of
-// the nodes it hears. It runs on the consumer's goroutine, one event at a
-// time, and must not block for long.
+// the nodes it hears. It runs as [WithStateHandler] describes, after the
+// node's own reaction to the event (the emergency of a loss, the error
+// behaviour of 0x1029) and never delays it.
 func WithHeartbeatHandler(h func(nmt.HeartbeatEvent)) Option {
 	return func(c *config) { c.onHB = h }
 }
 
 // WithTimeHandler calls h with every TIME message the node consumes
 // (0x1012 bit 31 set) while it is pre-operational or operational. It
-// runs on the TIME consumer's goroutine and must not block for long.
+// runs as [WithStateHandler] describes.
 func WithTimeHandler(h func(timestamp.Event)) Option {
 	return func(c *config) { c.onTime = h }
 }
@@ -136,6 +177,20 @@ func WithAutoStart() Option {
 // "load" to them save the current values of a group of parameters and
 // delete them ([Node.SaveParameters], [Node.RestoreDefaults]). Reads of
 // their sub-indices 1..4 return 1 (on command).
+//
+// One store transaction runs at a time: a save, restore or LSS store
+// requested while another runs fails at once with an error wrapping
+// [canopen.ErrBusy] (over SDO: abort 0x08000021, local control), also one
+// requested from the store's own Save or Load. Each transaction is
+// bounded ([WithStoreTimeouts]): past the bound the caller gets an error
+// wrapping [ErrStoreUncertain] (over SDO: abort 0x06060000), the store's
+// call goes on on its own goroutine and every transaction is refused
+// until it returns ([Stats.StoreAbandoned], [Stats.StoreBusy]). An NMT
+// reset waits for a transaction in progress and for the load of the
+// stored parameters at most its own bound; past it the reset goes on with
+// the values the dictionary holds, logs a warning and counts it
+// ([Stats.StoreResetSkipped]), so that the NMT commands after the reset
+// are executed.
 func WithStore(s store.Store) Option {
 	return func(c *config) { c.store = s }
 }

@@ -873,7 +873,7 @@ func (g *manager) subscribeEC(id canopen.NodeID) (*canbus.Subscription, error) {
 	return g.m.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{{
 		ID: canopen.FuncHeartbeat + canbus.ID(id), Mask: canbus.MaxStandardID,
 		Format: canbus.FormatStandard, Remote: canbus.RemoteDataOnly,
-	}}}))
+	}}}), canbus.WithOverflow(canbus.DropOldest))
 }
 
 // waitEC waits up to timeout for an error control message whose state

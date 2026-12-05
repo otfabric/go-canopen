@@ -748,8 +748,13 @@ func FuzzReceive(f *testing.F) {
 			mode = ModeDAM
 		}
 		setMPDO(t, d, false, 1, 0x281, mode)
+		var evMu sync.Mutex
 		var ev []pdo.ErrorEvent
-		c, err := NewConsumer(nopBus{}, d, 1, WithErrorHandler(func(e pdo.ErrorEvent) { ev = append(ev, e) }))
+		c, err := NewConsumer(nopBus{}, d, 1, WithErrorHandler(func(e pdo.ErrorEvent) {
+			evMu.Lock()
+			ev = append(ev, e)
+			evMu.Unlock()
+		}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -762,7 +767,10 @@ func FuzzReceive(f *testing.F) {
 			c.receive(&fr)
 			c.report()
 		}
+		_ = c.Close() // delivers the queued events
 		st := c.Stats()
+		evMu.Lock()
+		defer evMu.Unlock()
 		if st.Applied > st.Received || len(ev) > 2 {
 			t.Fatalf("%+v %+v", st, ev)
 		}

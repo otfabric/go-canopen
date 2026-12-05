@@ -11,6 +11,7 @@ import (
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -33,6 +34,9 @@ type Event struct {
 	// CiA 301 has the node signal it with EMCY 0x8240. It is only checked
 	// when the overflow value is known.
 	LengthError bool
+	// LostBefore counts the SYNCs received before this one that the
+	// handler did not get (its queue was full; [WithEventQueue]).
+	LostBefore uint64
 }
 
 // ConsumerStats counts what a [Consumer] did.
@@ -40,6 +44,12 @@ type ConsumerStats struct {
 	Received      uint64 `json:"received"`
 	LengthErrors  uint64 `json:"lengthErrors"`
 	CounterErrors uint64 `json:"counterErrors"` // counter not following the previous one: SYNC lost or duplicated
+	// EventsDropped counts SYNCs the handler did not get: dropped from its
+	// full queue, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers still running when Close stopped
+	// waiting for them.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // Consumer receives SYNC messages and reports them to a handler, with the
@@ -50,6 +60,7 @@ type Consumer struct {
 	lc     lifecycle.Service
 	wake   chan struct{}
 	inline bool
+	q      *deliver.Queue[Event] // the application's handler
 
 	mu          sync.Mutex
 	cob         canopen.COBID
@@ -70,6 +81,16 @@ func NewConsumer(bus canopen.Bus, opts ...Option) (*Consumer, error) {
 	// A handler of the library's own (callback.Library) runs on the
 	// consumer's goroutine.
 	c.inline = c.cfg.handler != nil && callback.IsLibrary(c.cfg.handler)
+	if h := c.cfg.handler; h != nil && !c.inline {
+		size := c.cfg.queue
+		if size <= 0 {
+			size = DefaultEventQueue
+		}
+		c.q = deliver.New("sync handler", size, c.cfg.log, func(e Event, lost uint64) {
+			e.LostBefore = lost
+			h(e)
+		})
+	}
 	c.cob = c.cfg.cob
 	if d := c.cfg.dict; d != nil {
 		cob, err := d.GetUint(od.IndexCOBIDSync, 0)
@@ -106,7 +127,7 @@ func (c *Consumer) subscribe() (*canbus.Subscription, canopen.COBID, error) {
 	c.mu.Unlock()
 	flt := cob.Filter()
 	flt.Remote = canbus.RemoteDataOnly
-	sub, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}))
+	sub, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}), canbus.WithOverflow(canbus.DropOldest))
 	if err != nil {
 		return nil, 0, fmt.Errorf("syncobj: subscribe: %w", err)
 	}
@@ -182,10 +203,10 @@ func (c *Consumer) run(ctx context.Context, sub *canbus.Subscription, cob canope
 			sub, cob = nsub, ncob
 		case f := <-sub.Frames():
 			if e, ok := c.receive(&f, cob); ok {
-				if h := c.cfg.handler; h != nil && c.inline {
-					h(e)
-				} else if h != nil {
-					callback.Do(c.cfg.log, "sync handler", func() { h(e) })
+				if c.inline {
+					c.cfg.handler(e)
+				} else if c.q != nil {
+					c.q.Push(e)
 				}
 			}
 		}
@@ -264,19 +285,27 @@ func (c *Consumer) Window() time.Duration {
 
 // Close stops the consumer and waits for it. It removes the write hooks
 // the consumer installed on the dictionary. It is safe to call more than
-// once and from several goroutines; called from the handler it does not
-// wait for the goroutine the handler runs on.
+// once and from several goroutines, and from the handler. It waits at
+// most one second for the SYNCs queued for the handler.
 func (c *Consumer) Close() error {
 	c.lc.Close()
 	c.hooks.remove()
+	if c.q != nil {
+		c.q.Close(0)
+	}
 	return nil
 }
 
 // Stats returns the counters.
 func (c *Consumer) Stats() ConsumerStats {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stats
+	s := c.stats
+	c.mu.Unlock()
+	if c.q != nil {
+		qs := c.q.Stats()
+		s.EventsDropped, s.HandlerAbandoned = qs.Dropped+qs.Discarded, qs.Abandoned
+	}
+	return s
 }
 
 // maxRxLatency bounds the plausible delay between a frame's kernel

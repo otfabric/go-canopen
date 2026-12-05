@@ -5,7 +5,6 @@ package callback
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"runtime"
 	"strings"
 	"sync"
@@ -139,7 +138,7 @@ func TestDecide(t *testing.T) {
 			defer cancel()
 			<-c.Done()
 			return c
-		}, func(context.Context) error { return no }, no},
+		}, func(context.Context) error { return no }, canopen.ErrLateDecision}, // not waited for
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := Decide(tc.ctx(), log, "authorizer", tc.decide)
@@ -152,36 +151,5 @@ func TestDecide(t *testing.T) {
 		func(context.Context) error { return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("late decision %v does not wrap the context's error", err)
-	}
-}
-
-// exiting is a handler whose methods call runtime.Goexit.
-type exiting struct{ taken *int }
-
-func (e exiting) Enabled(context.Context, slog.Level) bool { return true }
-func (e exiting) Handle(_ context.Context, r slog.Record) error {
-	if r.Message == msgFailed {
-		*e.taken++
-		return nil
-	}
-	runtime.Goexit()
-	return nil
-}
-func (e exiting) WithAttrs([]slog.Attr) slog.Handler { runtime.Goexit(); return e }
-func (e exiting) WithGroup(string) slog.Handler      { runtime.Goexit(); return e }
-
-func TestLoggerGoexit(t *testing.T) {
-	if l := slog.New(slog.DiscardHandler); Logger(l) != l {
-		t.Error("Logger guards the discarding default")
-	}
-	taken := 0
-	l := Logger(slog.New(exiting{&taken}))
-	l.Info("lost")
-	if taken != 1 {
-		t.Fatalf("failure reports %d, want 1", taken)
-	}
-	h := l.Handler()
-	if h.WithAttrs(nil) != h || h.WithGroup("g") != h {
-		t.Error("WithAttrs or WithGroup replaced the handler")
 	}
 }

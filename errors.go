@@ -36,6 +36,8 @@ var (
 
 	// ErrLateDecision reports a decision that allowed after the context
 	// the library gave it had ended (its deadline, or the Close of the
-	// service). The operation is refused.
+	// service), or that had not returned when it ended: the library does
+	// not wait for it, it goes on on its own goroutine and its result is
+	// ignored. The operation is refused.
 	ErrLateDecision = errors.New("canopen: decision returned after its context ended")
 )

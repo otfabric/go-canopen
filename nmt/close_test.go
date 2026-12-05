@@ -16,6 +16,7 @@ import (
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -106,17 +107,12 @@ func TestCloseEndsReset(t *testing.T) {
 			_ = s.Close()
 			close(closed)
 		}()
-		synctest.Wait()
-		select {
-		case <-closed:
-			t.Fatal("Close returned while a reset was in progress")
-		default:
-		}
-		release()
+		// Close abandons the reset handler: it does not wait for it.
+		<-closed
 		if err := <-reset; !errors.Is(err, canopen.ErrClosed) {
 			t.Errorf("Reset in progress at Close = %v, want ErrClosed", err)
 		}
-		<-closed
+		release()
 		if sent := sentBefore(t, a, sub); len(sent) != 1 {
 			t.Errorf("frames sent: %v, want the boot-up message of Start only", sent)
 		}
@@ -195,12 +191,15 @@ func TestSlaveHandlerClosesSlave(t *testing.T) {
 			go func() { done <- s.Start() }()
 			select {
 			case err := <-done:
-				if !errors.Is(err, canopen.ErrClosed) {
+				// The boot-up handler runs within Start; the state handler
+				// runs on the slave's event goroutine, after Start.
+				if name == "boot-up handler" && !errors.Is(err, canopen.ErrClosed) {
 					t.Errorf("Start whose %s closed the slave = %v, want ErrClosed", name, err)
 				}
 			case <-ctxT(t).Done():
 				t.Fatalf("Close called from the %s of Start did not return", name)
 			}
+			eventually(t, 2*time.Second, func() bool { return errors.Is(s.Start(), canopen.ErrClosed) })
 			want := 0 // closed before the boot-up message
 			if name == "state handler" {
 				want = 1 // closed after it
@@ -228,6 +227,7 @@ func (w *logBuffer) Write(p []byte) (int, error) {
 }
 
 func (w *logBuffer) String() string {
+	callback.SettleLogs(5 * time.Second) // the records are written on a goroutine of their own
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.b.String()
@@ -292,7 +292,12 @@ func TestSlaveHandlerDoesNotReturnNormally(t *testing.T) {
 	send(t, b, CommandFrame(5, canopen.NMTStop))
 	eventually(t, 2*time.Second, func() bool { return s.State() == canopen.StateStopped })
 	entries := log.String()
-	for _, want := range []string{"state handler", "reset handler", "boot-up handler", "watcher"} {
+	// The watcher runs on the dictionary's goroutine, which counts its
+	// failures.
+	if err := d.SyncWatchers(ctxT(t)); err != nil || d.WatcherStats().Failed == 0 {
+		t.Errorf("watcher failures %+v (%v)", d.WatcherStats(), err)
+	}
+	for _, want := range []string{"state handler", "reset handler", "boot-up handler"} {
 		if !strings.Contains(entries, want+" of the application") {
 			t.Errorf("no log entry for the %s", want)
 		}

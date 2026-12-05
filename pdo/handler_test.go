@@ -16,6 +16,7 @@ import (
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -37,6 +38,7 @@ func (w *logBuffer) logger() *slog.Logger { return slog.New(slog.NewTextHandler(
 // failures returns how many entries report a callback that did not
 // return normally, and whether each of the values was logged.
 func (w *logBuffer) failures(values ...string) (int, bool) {
+	callback.SettleLogs(5 * time.Second) // the records are written on a goroutine of their own
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	s := w.b.String()
@@ -128,6 +130,9 @@ func TestRPDOHandlers(t *testing.T) {
 	}
 	send(1)       // too short: the error handler is called
 	send(2, 3, 0) // the write hook, then the receive handler do not return normally
+	// A PDO that arrives while the previous one is still being written
+	// replaces it: send the last one once the previous one is written.
+	eventually(t, "the second PDO applied", func() bool { return rp.Stats().Applied == 1 })
 	send(4, 5, 0) // the error is resolved; the receive handler closes the RPDO
 	select {
 	case <-closed:

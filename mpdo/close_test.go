@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/od"
 	"github.com/otfabric/go-canopen/pdo"
@@ -129,6 +130,7 @@ func TestConsumerHandlers(t *testing.T) {
 	if st := c.Stats(); st.WriteErrors != 1 || st.Applied != 2 || st.NoObject != 1 {
 		t.Errorf("%+v, want 1 write error, 1 missing object and 2 applied", st)
 	}
+	waitEntries(func() string { mu.Lock(); defer mu.Unlock(); return buf.String() }, 4)
 	mu.Lock()
 	entries := buf.String()
 	mu.Unlock()
@@ -188,6 +190,53 @@ func TestConsumerEveryCloseWaits(t *testing.T) {
 		c.SetEnabled(true)
 		if err := c.Start(); !errors.Is(err, canopen.ErrClosed) {
 			t.Errorf("Start after Close = %v, want ErrClosed", err)
+		}
+	})
+}
+
+// waitEntries waits until the log holds n entries of a callback that did
+// not return normally: the handlers and the log records run on goroutines
+// of their own.
+func waitEntries(read func() string, n int) {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		callback.SettleLogs(time.Second)
+		if strings.Count(read(), `msg="callback did not return normally"`) >= n {
+			return
+		}
+	}
+}
+
+// TestConsumerCloseAbandonsHook (C11): Close does not wait for a write
+// hook a received MPDO runs: it returns, the write is counted as
+// abandoned, and its value is not stored when the hook returns.
+func TestConsumerCloseAbandonsHook(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := testbus.Pair(t)
+		da, db := device(t, 5), device(t, 6)
+		setMPDO(t, da, true, 1, 0x281, ModeDAM)
+		setMPDO(t, db, false, 1, 0x281, ModeDAM)
+		p := newProducer(t, a, da, 1)
+		entered, release := make(chan struct{}), make(chan struct{})
+		db.OnWrite(idxU8, 0, func(*od.Variable, []byte) error {
+			close(entered)
+			<-release
+			return nil
+		})
+		c := newConsumer(t, b, db, 1)
+		if err := p.SendDAM(context.Background(), 6, idxU8, 0, []byte{7}); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if st := c.Stats(); st.Abandoned != 1 || st.Applied != 0 {
+			t.Errorf("stats %+v: want 1 abandoned, none applied", st)
+		}
+		close(release)
+		synctest.Wait()
+		if getU(db, idxU8, 0) == 7 {
+			t.Error("the abandoned write was stored")
 		}
 	})
 }

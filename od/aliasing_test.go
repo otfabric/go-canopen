@@ -4,6 +4,7 @@ package od
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/otfabric/go-canopen"
@@ -144,6 +145,9 @@ func TestHookAndWatcherData(t *testing.T) {
 	defer unhook()
 	arg := []byte{7, 8}
 	if err := d.Write(idxAliasDomain, 0, arg); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SyncWatchers(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if &hooked[0] != &arg[0] {

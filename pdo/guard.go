@@ -3,6 +3,7 @@
 package pdo
 
 import (
+	"context"
 	"log/slog"
 	"sync/atomic"
 	"time"
@@ -95,27 +96,46 @@ func (a *access) runsApp() bool {
 // run accesses the mapped objects of m; errs[i] is the error of object
 // i (nil when it succeeded). A read stops at the first error. A hook
 // that ends its goroutine fails the object it was called for and the
-// objects after it.
-func (a *access) run(m Mapping, vals [][]byte, errs []error, read bool) {
+// objects after it. When ctx (the PDO's: Close) ends while a hook runs,
+// the access is abandoned: run returns true at once, the hook goes on on
+// its goroutine, and the dictionary refuses the writes it makes from then
+// on; the access's state then stays the abandoned goroutine's, so the
+// caller must not release the reservation.
+func (a *access) run(ctx context.Context, m Mapping, vals [][]byte, errs []error, read bool) (abandoned bool) {
 	a.m, a.vals, a.errs, a.i, a.read = m, vals, errs, 0, read
 	if !a.runsApp() {
 		// No hook or watcher of the application: on the PDO's
 		// goroutine, without the hand-off (Call stops a panic).
 		a.Call()
-	} else if !a.g.Do(a.log, "dictionary hook", a) {
-		for ; a.i < len(m); a.i++ {
-			errs[a.i] = errGeneral
+	} else {
+		fail, r := a.g.CallCtx(ctx, "dictionary hook", a)
+		if r == callback.Abandoned {
+			return true
+		}
+		if fail != nil {
+			fail.Report(a.log)
+			for ; a.i < len(m); a.i++ {
+				errs[a.i] = errGeneral
+			}
 		}
 	}
 	a.m, a.vals, a.errs = nil, nil, nil
+	return false
 }
 
-// guardClock returns the clock of WithClock guarded: one that does not
-// return normally is logged and the system clock's time is used.
-func guardClock(log *slog.Logger, now func() time.Time) func() time.Time {
+// guardClock returns the clock of WithClock guarded: it runs on a
+// goroutine of its own and is waited for at most DefaultClockTimeout. One
+// that does not return normally is logged, one that does not return in
+// time is abandoned (and the next calls are not made while it runs), and
+// the system clock's time is used for both.
+func guardClock(log *slog.Logger, slot *callback.Slot, now func() time.Time) func() time.Time {
 	return func() time.Time {
-		t := time.Now()
-		callback.Do(log, "clock", func() { t = now() })
+		var t time.Time
+		fail, r := slot.Call(context.Background(), DefaultClockTimeout, "clock", callback.Func(func() { t = now() }))
+		if r != callback.Returned || fail != nil {
+			fail.Report(log)
+			return time.Now()
+		}
 		return t
 	}
 }

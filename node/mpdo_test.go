@@ -128,6 +128,10 @@ func TestMPDOBetweenNodes(t *testing.T) {
 	}
 	waitState(t, a, canopen.StatePreOperational)
 	waitState(t, b, canopen.StatePreOperational)
+	// The state handlers run on their own goroutine: wait for them too,
+	// so that the wait for Operational below does not see the earlier one.
+	ea.waitFor(t, canopen.StatePreOperational)
+	eb.waitFor(t, canopen.StatePreOperational)
 	if err := r.m.ConfigureMPDO(ctx, 5, true, 3, mpdo.MappingDAM, 0x385, 0); err != nil {
 		t.Fatal(err)
 	}

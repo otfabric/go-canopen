@@ -36,12 +36,15 @@ type ServerStats struct {
 	Reacks          uint64 `json:"reacks"`          // block acknowledgements repeated
 	Ignored         uint64 `json:"ignored"`         // messages ignored (out of sequence, stale, disabled)
 	SendErrors      uint64 `json:"sendErrors"`      // messages the bus failed to send
+	// HandlerAbandoned counts dictionary hooks and event handlers of the
+	// application Close abandoned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 type serverStats struct {
 	requests, uploads, downloads, blocks, switches, bytesUp, bytesDown atomic.Uint64
 	abortsSent, abortsReceived, timeouts, restarts, reacks, ignored    atomic.Uint64
-	sendErrors                                                         atomic.Uint64
+	sendErrors, abandoned                                              atomic.Uint64
 }
 
 // Server is an SDO server (CiA 301 7.2.4): it serves an object dictionary
@@ -158,7 +161,7 @@ func (s *Server) Start() error {
 	if s.cfg.resetNode != 0 {
 		filters = append(filters, canbus.ExactStandard(canopen.FuncNMT))
 	}
-	sub, err := s.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: filters}))
+	sub, err := s.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: filters}), canbus.WithOverflow(canbus.DropNewest))
 	if err != nil {
 		return fmt.Errorf("sdo: subscribe: %w", err)
 	}
@@ -174,12 +177,13 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Close stops the server and waits for it. It is safe to call more than
-// once and from several goroutines: every call returns only when the
-// server's goroutine has ended, that is, when a dictionary hook the
-// server was running has returned. Called from such a hook (on the
-// server's goroutine) it does not wait for that goroutine, which ends
-// when the hook returns.
+// Close stops the server and waits for its goroutine. It is safe to call
+// more than once and from several goroutines. A dictionary hook, event
+// handler or Authorizer of the application the server is running is
+// abandoned: it goes on on its own goroutine, the dictionary refuses its
+// writes, and it is counted (ServerStats.HandlerAbandoned), so Close does
+// not wait for it. Called from such a hook it does not wait for the
+// server's goroutine.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
@@ -246,6 +250,7 @@ func (s *Server) Stats() ServerStats {
 		AbortsSent: st.abortsSent.Load(), AbortsReceived: st.abortsReceived.Load(),
 		Timeouts: st.timeouts.Load(), Restarts: st.restarts.Load(), Reacks: st.reacks.Load(),
 		Ignored: st.ignored.Load(), SendErrors: st.sendErrors.Load(),
+		HandlerAbandoned: st.abandoned.Load(),
 	}
 }
 
@@ -254,7 +259,7 @@ func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machin
 		d: s.d, out: send, maxSize: s.cfg.maxSize, blkSize: u8(s.cfg.blkSize),
 		crcOK: s.cfg.crc, st: &s.st, c2s: s.c2s, s2c: s.s2c,
 	}
-	m.guarded(s.log)
+	m.guarded(ctx, s.log)
 	if a := s.cfg.authorize; a != nil {
 		m.decide = func(req Request) error {
 			dctx, cancel := context.WithTimeout(ctx, s.cfg.timeout)
@@ -263,7 +268,11 @@ func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machin
 		}
 	}
 	if h := s.cfg.events; h != nil {
-		m.event = func(ev Event) { callback.Do(s.log, "sdo event handler", func() { h(ev) }) }
+		m.event = func(ev Event) {
+			if _, r := callback.DoCtx(ctx, s.log, "sdo event handler", func() { h(ev) }); r == callback.Abandoned {
+				s.st.abandoned.Add(1)
+			}
+		}
 	}
 	return m
 }
@@ -273,6 +282,11 @@ func (s *Server) run(ctx context.Context) {
 	defer close(s.done)
 	s.runID.Store(goid.ID())
 	m := s.newMachine(ctx, func(f frame) error {
+		if err := ctx.Err(); err != nil {
+			// Closed: the server sends nothing more (not the abort of
+			// an access Close abandoned).
+			return err
+		}
 		cf := canFrame(s.s2c, f)
 		sctx, cancel := context.WithTimeout(ctx, s.cfg.timeout)
 		err := s.bus.Send(sctx, &cf)

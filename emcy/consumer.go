@@ -10,7 +10,7 @@ import (
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
-	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
 )
 
@@ -27,6 +27,14 @@ type Event struct {
 	// classical part. Every event a consumer hands out (to its handler,
 	// from [Consumer.Last]) has an FD message of its own.
 	FD *FDMessage `json:"fd,omitempty"`
+	// LostBefore is the number of emergency messages the handler did not
+	// get before this one: frames lost before the consumer received them
+	// (the bus reports them with the next frame, canbus.Frame.LostBefore:
+	// the subscription's full queue and the transport's drops, which may
+	// include frames of other identifiers; their nodes are unknown), and
+	// events dropped from the handler's full queue ([WithEventQueue]).
+	// [Consumer.Last] returns each node's latest message received.
+	LostBefore uint64 `json:"lostBefore,omitempty"`
 }
 
 // ConsumerStats counts what a [Consumer] did.
@@ -34,6 +42,17 @@ type ConsumerStats struct {
 	Received uint64 `json:"received"` // emergency messages delivered
 	Resets   uint64 `json:"resets"`   // of which error resets
 	Invalid  uint64 `json:"invalid"`  // malformed frames
+	// Dropped counts the frames lost before the consumer received them,
+	// as the bus reports them (canbus.Frame.LostBefore): emergency
+	// messages, and possibly frames of other identifiers the transport
+	// dropped.
+	Dropped uint64 `json:"dropped"`
+	// EventsDropped counts the events the handler did not get: dropped
+	// from its full queue, or still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handler calls still running when Close
+	// returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // Consumer receives emergency messages: by default those of every node on
@@ -44,15 +63,24 @@ type Consumer struct {
 	cfg config
 	lc  lifecycle.Service
 
-	mu    sync.Mutex
-	stats ConsumerStats
-	last  map[canopen.NodeID]Event
+	mu      sync.Mutex
+	stats   ConsumerStats
+	last    map[canopen.NodeID]Event
+	subLost uint64 // frames lost since the last event handed out
+	q       *deliver.Queue[Event]
 }
 
 // NewConsumer returns an emergency consumer. Options: [WithLogger],
 // [WithHandler], [WithProducer], [WithFD], [WithFDLayout].
 func NewConsumer(bus canopen.Bus, opts ...Option) *Consumer {
-	return &Consumer{bus: bus, cfg: newConfig(opts), last: map[canopen.NodeID]Event{}}
+	c := &Consumer{bus: bus, cfg: newConfig(opts), last: map[canopen.NodeID]Event{}}
+	if h := c.cfg.handler; h != nil {
+		c.q = deliver.New("emcy handler", c.cfg.queueSize(), c.cfg.log, func(e Event, lost uint64) {
+			e.LostBefore += lost
+			h(e)
+		})
+	}
+	return c
 }
 
 // Start subscribes to the emergency identifiers and starts delivering.
@@ -67,7 +95,7 @@ func (c *Consumer) Start() error {
 			flt.Remote = canbus.RemoteDataOnly
 			fs.Filters = append(fs.Filters, flt)
 		}
-		sub, err := c.bus.Subscribe(canbus.WithFilters(fs))
+		sub, err := c.bus.Subscribe(canbus.WithFilters(fs), canbus.WithOverflow(canbus.DropOldest))
 		if err != nil {
 			return nil, fmt.Errorf("emcy: subscribe: %w", err)
 		}
@@ -78,7 +106,7 @@ func (c *Consumer) Start() error {
 				if err != nil {
 					return
 				}
-				c.receive(&f)
+				c.onFrame(&f)
 			}
 		}, nil
 	})
@@ -132,12 +160,34 @@ func (c *Consumer) receive(f *canbus.Frame) {
 		c.stats.Resets++
 	}
 	c.last[node] = e
+	lost := c.subLost
+	c.subLost = 0
 	c.mu.Unlock()
 	c.cfg.log.Info("emcy", "node", int(node), "message", m.String())
-	if h := c.cfg.handler; h != nil {
+	if c.q != nil {
 		ev := own(e)
-		callback.Do(c.cfg.log, "emcy handler", func() { h(ev) })
+		ev.LostBefore = lost
+		c.q.Push(ev)
 	}
+}
+
+// onFrame handles a received frame: the gap the bus reports before it,
+// then the frame.
+func (c *Consumer) onFrame(f *canbus.Frame) {
+	c.countLost(f.LostBefore)
+	c.receive(f)
+}
+
+// countLost counts the frames the bus lost before a received one (its
+// LostBefore): they are announced with the next event.
+func (c *Consumer) countLost(n uint64) {
+	if n == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.subLost += n
+	c.stats.Dropped += n
+	c.mu.Unlock()
 }
 
 // own returns e with a CANopen FD message of its own: the consumer keeps
@@ -165,12 +215,20 @@ func (c *Consumer) Last(node canopen.NodeID) (Event, bool) {
 // not wait for the goroutine the handler runs on.
 func (c *Consumer) Close() error {
 	c.lc.Close()
+	if c.q != nil {
+		c.q.Close(deliver.DefaultCloseTimeout)
+	}
 	return nil
 }
 
 // Stats returns the counters.
 func (c *Consumer) Stats() ConsumerStats {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stats
+	st := c.stats
+	c.mu.Unlock()
+	if c.q != nil {
+		q := c.q.Stats()
+		st.EventsDropped, st.HandlerAbandoned = q.Dropped+q.Discarded, q.Abandoned
+	}
+	return st
 }

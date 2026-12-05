@@ -19,7 +19,7 @@ Error control:
   - [HeartbeatConsumer](#type-heartbeatconsumer) tracks the state of every node, supervises the configured ones (explicitly, or from the consumer heartbeat time entries of 0x1016) and reports boot-ups, state changes, timeouts (once per loss) and resumption. [HeartbeatConsumer.WaitState](#func-heartbeatconsumer-waitstate) and [HeartbeatConsumer.WaitBootUp](#func-heartbeatconsumer-waitbootup) help an NMT master sequence its commands.
   - [GuardMaster](#type-guardmaster) and [GuardResponder](#type-guardresponder) implement the legacy node guarding and life guarding protocol (remote frames with a toggling state response).
 
-Every long-running service has Start, which subscribes before it returns so that no frame is missed afterwards, and Close, which stops it and waits for its goroutine; Close is safe to call more than once and from several goroutines. Callbacks (handler options) run on the service's goroutine, one call at a time (the state, reset and boot-up handlers of a [Slave](#type-slave) on the goroutine that caused the change), and must not block for long. A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that panics or calls runtime.Goexit (it runs on a goroutine of its own while the service waits) is logged with its stack ("callback did not return normally"), and the service goes on. A [Slave](#type-slave) asks the application about every command addressed to it before executing it ([WithAuthorizer](#func-withauthorizer); a refused command is discarded, as NMT has no response) and reports each decision ([WithCommandHandler](#func-withcommandhandler)). Services configured [WithDictionary](#func-withdictionary) read their parameters from the standard objects and follow writes of them, as an SDO server makes them, while running.
+Every long-running service has Start, which subscribes before it returns so that no frame is missed afterwards, and Close, which stops it and waits for its goroutine; Close is safe to call more than once and from several goroutines, and its wait for the application's code is bounded. Callbacks never run on the goroutine that receives frames or supervises: the event handlers (heartbeat, guard, state, command) run on a delivery goroutine of the service, one call at a time, fed by a bounded queue that drops its oldest event when full and counts it (EventsDropped, LostBefore); the handlers a [Slave](#type-slave) must wait for (the Authorizer, the transition, reset and boot-up handlers) run on a goroutine of their own with a bounded wait ([WithHandlerTimeout](#func-withhandlertimeout)), after which they are abandoned and counted. A callback may call the service's methods, and its Close, which then does not wait for the goroutine the callback runs on. A callback that panics or calls runtime.Goexit is logged with its stack ("callback did not return normally"), and the service goes on. A [Slave](#type-slave) asks the application about every command addressed to it before executing it ([WithAuthorizer](#func-withauthorizer); a refused command is discarded, as NMT has no response) and reports each decision ([WithCommandHandler](#func-withcommandhandler)). Services configured [WithDictionary](#func-withdictionary) read their parameters from the standard objects and follow writes of them, as an SDO server makes them, while running.
 
 ## Constants
 
@@ -33,6 +33,18 @@ const (
 ```
 
 Dictionary areas an NMT reset restores (CiA 301 7.3.2.2.1).
+
+```go
+const DefaultEventQueue = 256
+```
+
+DefaultEventQueue is how many events of a service wait at most for its handler ([WithEventQueue](#func-witheventqueue)).
+
+```go
+const DefaultHandlerTimeout = time.Second
+```
+
+DefaultHandlerTimeout is how long a [Slave](#type-slave) waits at most for a handler that must return before it goes on (the Authorizer, the transition, reset and boot-up handlers; [WithHandlerTimeout](#func-withhandlertimeout)).
 
 ```go
 const Unconfigured canopen.NodeID = 0xFF
@@ -142,6 +154,9 @@ type CommandEvent struct {
 	// [canopen.ErrLateDecision]).
 	Refused bool
 	Err     error
+	// LostBefore is the number of events the command handler did not get
+	// before this one: dropped from a full queue ([WithEventQueue]).
+	LostBefore uint64
 }
 ```
 
@@ -176,6 +191,9 @@ type GuardEvent struct {
 	Node  canopen.NodeID
 	State canopen.NMTState // the node's state after the event (Unknown after a GuardMaster timeout)
 	Time  time.Time
+	// LostBefore is the number of events the handler did not get before
+	// this one: dropped from a full queue ([WithEventQueue]).
+	LostBefore uint64
 }
 ```
 
@@ -361,6 +379,12 @@ type GuardStats struct {
 	ToggleErrors uint64 `json:"toggleErrors"` // responses with a wrong toggle bit (master)
 	Timeouts     uint64 `json:"timeouts"`     // GuardTimeout events
 	Errors       uint64 `json:"errors"`       // send failures
+	// EventsDropped counts the events the handler did not get: dropped
+	// from a full queue, or still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handler calls still running when Close
+	// returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -479,6 +503,12 @@ type HeartbeatConsumerStats struct {
 	Invalid  uint64 `json:"invalid"`  // malformed error control frames
 	BootUps  uint64 `json:"bootUps"`
 	Timeouts uint64 `json:"timeouts"`
+	// EventsDropped counts the events the handler did not get: dropped
+	// from a full queue, or still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handler calls still running when Close
+	// returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -497,6 +527,11 @@ type HeartbeatEvent struct {
 	// detected. A consumer that processes frames late (a loaded system)
 	// still reports when they arrived.
 	Time time.Time
+	// LostBefore is the number of events the handler did not get before
+	// this one: dropped from a full queue ([WithEventQueue]). The state
+	// of every node is in [HeartbeatConsumer.Status] whatever the handler
+	// missed.
+	LostBefore uint64
 }
 ```
 
@@ -706,7 +741,7 @@ WithAuthorizer makes a [Slave](#type-slave) ask a about every NMT command addres
 
 a is supplemental: it runs after the checks of CiA 301 (the frame, the addressed node-ID, an unconfigured node executing only resets) and can only refuse what they allow. It grants one command; the state a start grants lasts until the next command, local change or reset.
 
-a runs on a goroutine of its own while the slave's goroutine waits: meanwhile no other NMT command is executed (they wait in the subscription, in order). Its context ends at [Slave.Close](#func-slave-close); it has no deadline. A decision that allows after Close refuses ([canopen.ErrLateDecision](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrLateDecision)); one that panics or calls runtime.Goexit refuses ([canopen.ErrDecisionFailed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrDecisionFailed)) and the slave goes on. a may call [Slave.Close](#func-slave-close). Only a Slave uses this option: [NewHeartbeatProducer](#func-newheartbeatproducer), [NewHeartbeatConsumer](#func-newheartbeatconsumer) and [NewGuardResponder](#func-newguardresponder) fail with it, and [NewMaster](#func-newmaster) and [NewGuardMaster](#func-newguardmaster), which execute no command, ignore it.
+a runs on a goroutine of its own while the slave's goroutine waits, at most the handler timeout ([WithHandlerTimeout](#func-withhandlertimeout), default DefaultHandlerTimeout): its context ends then, and at [Slave.Close](#func-slave-close). A decision that does not come in time refuses ([canopen.ErrLateDecision](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrLateDecision), SlaveStats.HandlerTimeouts) and is left running; until it returns, the next commands are refused at once (an error wrapping [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy), SlaveStats.HandlersSkipped). A decision that allows after its context ended refuses ([canopen.ErrLateDecision](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrLateDecision)); one that panics or calls runtime.Goexit refuses ([canopen.ErrDecisionFailed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrDecisionFailed)) and the slave goes on. a may call [Slave.Close](#func-slave-close). Only a Slave uses this option: [NewHeartbeatProducer](#func-newheartbeatproducer), [NewHeartbeatConsumer](#func-newheartbeatconsumer) and [NewGuardResponder](#func-newguardresponder) fail with it, and [NewMaster](#func-newmaster) and [NewGuardMaster](#func-newguardmaster), which execute no command, ignore it.
 
 #### func WithBootUpHandler
 
@@ -714,7 +749,7 @@ a runs on a goroutine of its own while the slave's goroutine waits: meanwhile no
 func WithBootUpHandler(h func()) Option
 ```
 
-WithBootUpHandler calls h just before a [Slave](#type-slave) sends its boot-up message (at Start and after every reset), on the goroutine that sends it: the moment the node stops being Initialising, for services that must not act on frames received earlier. It must not block. It may call [Slave.Close](#func-slave-close): the boot-up message is then not sent.
+WithBootUpHandler calls h just before a [Slave](#type-slave) sends its boot-up message (at Start and after every reset): the moment the node stops being Initialising, for services that must not act on frames received earlier. It runs on a goroutine of its own while the goroutine that sends the message waits, at most the handler timeout ([WithHandlerTimeout](#func-withhandlertimeout)); past it the message is sent and the call is counted and left running, as for [WithResetHandler](#func-withresethandler). It may call [Slave.Close](#func-slave-close): the boot-up message is then not sent.
 
 #### func WithCommandHandler
 
@@ -722,7 +757,7 @@ WithBootUpHandler calls h just before a [Slave](#type-slave) sends its boot-up m
 func WithCommandHandler(h func(CommandEvent)) Option
 ```
 
-WithCommandHandler calls h with the decision about every NMT command addressed to a [Slave](#type-slave) (allowed or refused, with or without an Authorizer), on the slave's goroutine before the command is executed (h runs on a goroutine of its own while the slave waits, so it must return at once). Nothing is queued or dropped; a panic or runtime.Goexit in h is logged and changes nothing the slave does. Only a Slave uses it (see [WithAuthorizer](#func-withauthorizer)).
+WithCommandHandler calls h with the decision about every NMT command addressed to a [Slave](#type-slave) (allowed or refused, with or without an Authorizer), made before the command is executed. h runs on a goroutine of its own, one call at a time, in order; the slave does not wait for it. Events wait in a bounded queue ([WithEventQueue](#func-witheventqueue)); when it is full the oldest is dropped, counted (SlaveStats.EventsDropped) and announced with the next event (CommandEvent.LostBefore). A panic or runtime.Goexit in h is logged and changes nothing the slave does. [Slave.Close](#func-slave-close) waits a bounded time for the queued events and abandons a call still running (SlaveStats.HandlerAbandoned). Only a Slave uses it (see [WithAuthorizer](#func-withauthorizer)).
 
 #### func WithDictionary
 
@@ -736,6 +771,14 @@ WithDictionary takes the service's parameters from an object dictionary and foll
   - [HeartbeatProducer](#type-heartbeatproducer): the period is the producer heartbeat time 0x1017 (ms);
   - [HeartbeatConsumer](#type-heartbeatconsumer): the supervised nodes are the entries of the consumer heartbeat time 0x1016 (node-ID in bits 16..23, time in ms in bits 0..15), and writes that would supervise one node twice are refused with [canopen.AbortParamIncompatible](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortParamIncompatible);
   - [GuardResponder](#type-guardresponder): the life guarding parameters are the guard time 0x100C (ms) and the life time factor 0x100D.
+
+#### func WithEventQueue
+
+```go
+func WithEventQueue(n int) Option
+```
+
+WithEventQueue sets how many events wait at most for the handler of [WithHeartbeatHandler](#func-withheartbeathandler), [WithGuardHandler](#func-withguardhandler), [WithStateHandler](#func-withstatehandler) or [WithCommandHandler](#func-withcommandhandler) (default DefaultEventQueue; a value below 1 is 1). A handler runs on a goroutine of the service's own, never on the one receiving frames or supervising: while it runs the service goes on and further events wait. An event that finds the queue full replaces the oldest waiting one, which is counted in the service's statistics (EventsDropped) and announced to the handler with the next event it gets (LostBefore).
 
 #### func WithFD
 
@@ -751,7 +794,15 @@ WithFD selects CANopen FD (CiA 1301), which carries every protocol in CAN FD fra
 func WithGuardHandler(h func(GuardEvent)) Option
 ```
 
-WithGuardHandler calls h for the events of a [GuardMaster](#type-guardmaster) or a [GuardResponder](#type-guardresponder), on its goroutine, one at a time; h must not block for long. It may call the service's methods, and its Close, which then does not wait for the goroutine the handler runs on.
+WithGuardHandler calls h for the events of a [GuardMaster](#type-guardmaster) or a [GuardResponder](#type-guardresponder), on a goroutine of its own, one at a time, in order. The service does not wait for it: a slow handler delays no guard request and no life guarding. Events wait in a bounded queue ([WithEventQueue](#func-witheventqueue)); when it is full the oldest is dropped, counted (GuardStats.EventsDropped) and announced with the next event (GuardEvent.LostBefore). It may call the service's methods, and its Close, which waits a bounded time for the queued events and abandons a call still running (GuardStats.HandlerAbandoned).
+
+#### func WithHandlerTimeout
+
+```go
+func WithHandlerTimeout(d time.Duration) Option
+```
+
+WithHandlerTimeout sets how long a [Slave](#type-slave) waits at most for its Authorizer and for the handlers of [WithTransitionHandler](#func-withtransitionhandler), [WithResetHandler](#func-withresethandler) and [WithBootUpHandler](#func-withbootuphandler) (default DefaultHandlerTimeout; a value that is not positive is the default). Past it the slave goes on as described for each, counts the call in [SlaveStats](#type-slavestats) (HandlerTimeouts) and leaves it running on its own goroutine; until it returns, the slave does not call that handler again (HandlersSkipped).
 
 #### func WithHeartbeatHandler
 
@@ -759,7 +810,7 @@ WithGuardHandler calls h for the events of a [GuardMaster](#type-guardmaster) or
 func WithHeartbeatHandler(h func(HeartbeatEvent)) Option
 ```
 
-WithHeartbeatHandler calls h for the events of a [HeartbeatConsumer](#type-heartbeatconsumer), on its goroutine, one at a time; h must not block for long: while it runs no heartbeat is processed. It may call the consumer's methods, and [HeartbeatConsumer.Close](#func-heartbeatconsumer-close), which then does not wait for the goroutine the handler runs on.
+WithHeartbeatHandler calls h for the events of a [HeartbeatConsumer](#type-heartbeatconsumer), on a goroutine of its own, one at a time, in order. The consumer does not wait for it: a slow handler delays no heartbeat processing and no timeout of any node. Events wait in a bounded queue ([WithEventQueue](#func-witheventqueue)); when it is full the oldest is dropped, counted (HeartbeatConsumerStats.EventsDropped) and announced with the next event (HeartbeatEvent.LostBefore). It may call the consumer's methods, and [HeartbeatConsumer.Close](#func-heartbeatconsumer-close), which waits a bounded time for the queued events and abandons a call still running (HeartbeatConsumerStats.HandlerAbandoned).
 
 #### func WithHeartbeatPeriod
 
@@ -791,7 +842,7 @@ WithLogger logs service events to l (all services). The default logs nothing.
 func WithResetHandler(h func(ResetKind)) Option
 ```
 
-WithResetHandler calls h during an NMT reset of a [Slave](#type-slave), after the dictionary areas were restored (see [WithDictionary](#func-withdictionary)) and before the boot-up message: the place to reload stored parameters or reinitialise the application. It runs on the goroutine that does the reset (the slave's for an NMT command, the caller's for [Slave.Reset](#func-slave-reset)), may call [Slave.Close](#func-slave-close) and must not call [Slave.Reset](#func-slave-reset).
+WithResetHandler calls h during an NMT reset of a [Slave](#type-slave), after the dictionary areas were restored (see [WithDictionary](#func-withdictionary)) and before the boot-up message: the place to reload stored parameters or reinitialise the application. It runs on a goroutine of its own while the goroutine that does the reset (the slave's for an NMT command, the caller's for [Slave.Reset](#func-slave-reset)) waits, at most the handler timeout ([WithHandlerTimeout](#func-withhandlertimeout), and [Slave.Close](#func-slave-close)): past it the reset goes on, the call is counted (SlaveStats.HandlerTimeouts) and left running, and later resets do not call h until it returned (SlaveStats.HandlersSkipped). It may call [Slave.Close](#func-slave-close); a [Slave.Reset](#func-slave-reset) from h fails with an error wrapping [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy).
 
 #### func WithStateHandler
 
@@ -799,7 +850,7 @@ WithResetHandler calls h during an NMT reset of a [Slave](#type-slave), after th
 func WithStateHandler(h func(StateChange)) Option
 ```
 
-WithStateHandler calls h for every NMT state change of a [Slave](#type-slave), after the slave took the new state (and after the handler of [WithTransitionHandler](#func-withtransitionhandler) returned). It runs on the goroutine that caused the change (the slave's for NMT commands, the caller's for Start, SetState and Reset) and must not block for long. Two changes made by different goroutines call it concurrently, in either order: read [Slave.State](#func-slave-state) for the state that holds. It may call the slave's methods, [Slave.Close](#func-slave-close) included (see there). A handler that does not return normally is logged and the slave goes on, as for every handler of this package.
+WithStateHandler calls h for every NMT state change of a [Slave](#type-slave), after the slave took the new state (and after the handler of [WithTransitionHandler](#func-withtransitionhandler) returned). h runs on a goroutine of its own, one call at a time, in the order of the changes; neither the slave nor the goroutine that caused the change waits for it, so a slow handler delays no NMT command. Changes wait in a bounded queue ([WithEventQueue](#func-witheventqueue)); when it is full the oldest is dropped, counted (SlaveStats.EventsDropped) and announced with the next change (StateChange.LostBefore): read [Slave.State](#func-slave-state) for the state that holds. It may call the slave's methods, [Slave.Close](#func-slave-close) included, which waits a bounded time for the queued changes and abandons a call still running (SlaveStats.HandlerAbandoned). A handler that does not return normally is logged and the slave goes on, as for every handler of this package.
 
 #### func WithTransitionHandler
 
@@ -809,7 +860,7 @@ func WithTransitionHandler(h func(StateChange)) Option
 
 WithTransitionHandler calls h for every NMT state change of a [Slave](#type-slave) before the slave takes the new state: the place to switch the services of the node to the new state (CiA 301 v4.0.2 9.4.2.2.3: "Transitioning to OPERATIONAL creates all PDOs"), so that nothing that reads the state ([Slave.State](#func-slave-state), a [HeartbeatProducer](#type-heartbeatproducer), a [GuardResponder](#type-guardresponder), the handler of [WithStateHandler](#func-withstatehandler)) sees a state whose services do not run yet. Until h returns the slave reports the state it leaves.
 
-The slave makes one transition at a time: a state change by another goroutine (an NMT command, [Slave.SetState](#func-slave-setstate), [Slave.Reset](#func-slave-reset)) waits until h returned and the state was taken. h runs on a goroutine of its own while the goroutine making the change waits, and must not block for long; it must not change the slave's state ([Slave.SetState](#func-slave-setstate), [Slave.Reset](#func-slave-reset)): the change would wait for h. A handler that does not return normally is logged and the slave takes the new state all the same (NMT has no response that could refuse a command once executed; [WithAuthorizer](#func-withauthorizer) decides before).
+The slave makes one transition at a time: a state change by another goroutine (an NMT command, [Slave.SetState](#func-slave-setstate), [Slave.Reset](#func-slave-reset)) waits until h returned and the state was taken. h runs on a goroutine of its own while the goroutine making the change waits, at most the handler timeout ([WithHandlerTimeout](#func-withhandlertimeout), and [Slave.Close](#func-slave-close)): past it the slave takes the new state, counts the call (SlaveStats.HandlerTimeouts) and leaves it running; until it returns, the next transitions are made without calling h (SlaveStats.HandlersSkipped). A state change that h requests ([Slave.SetState](#func-slave-setstate), [Slave.Reset](#func-slave-reset)) fails with an error wrapping [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy). A handler that does not return normally is logged and the slave takes the new state all the same (NMT has no response that could refuse a command once executed; [WithAuthorizer](#func-withauthorizer) decides before).
 
 ### type ResetKind
 
@@ -854,6 +905,13 @@ type Slave struct {
 	// identifier of the goroutine inside a reset
 	// trMu serialises the state transitions: the transition handler,
 	// then the new state.
+
+	// trOwner is the identifier of the goroutine making a transition (0:
+	// none): a state change asked for by the transition handler, which
+	// acts for it, is refused at once.
+
+	// The handlers that must return before the slave goes on run in a
+	// slot each, with a bounded wait.
 
 	// 0: none
 
@@ -948,6 +1006,20 @@ type SlaveStats struct {
 	Invalid  uint64 `json:"invalid"`  // malformed NMT frames
 	BootUps  uint64 `json:"bootUps"`  // boot-up messages sent
 	Resets   uint64 `json:"resets"`   // resets done
+	// HandlerTimeouts counts the calls of the Authorizer and of the
+	// transition, reset and boot-up handlers the slave stopped waiting
+	// for ([WithHandlerTimeout], or Close) and left running.
+	HandlerTimeouts uint64 `json:"handlerTimeouts"`
+	// HandlersSkipped counts the calls of those not made because an
+	// earlier call of the same one was still running.
+	HandlersSkipped uint64 `json:"handlersSkipped"`
+	// EventsDropped counts the events the state and command handlers
+	// did not get: dropped from a full queue, or still queued when Close
+	// gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts state and command handler calls still
+	// running when Close returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -964,6 +1036,10 @@ type StateChange struct {
 	// change (Start, SetState) and for the end of a reset (boot-up).
 	Command canopen.NMTCommand
 	Time    time.Time
+	// LostBefore is the number of changes the state handler did not get
+	// before this one: dropped from a full queue ([WithEventQueue]).
+	// [Slave.State] has the state that holds.
+	LostBefore uint64
 }
 ```
 

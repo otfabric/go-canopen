@@ -66,7 +66,7 @@ func operational(t *testing.T, bus canopen.Bus, n *node.Node) {
 // TestOwnSyncKeepsPeriodWhileHookBlocks (C1): a read hook of a mapped
 // object blocks in the processing of the node's own SYNC. The producer
 // keeps its 10 ms period: 9 SYNCs in 95 ms. The first waits for the
-// PDOs, the 8 after it replace it in turn and are counted. Released, the
+// TPDO, the 8 after it replace it in turn and are counted by the TPDO. Released, the
 // PDOs send the blocked SYNC's TPDO and then the latest SYNC's, and the
 // next SYNCs are processed one by one, with nothing more coalesced.
 func TestOwnSyncKeepsPeriodWhileHookBlocks(t *testing.T) {
@@ -95,8 +95,8 @@ func TestOwnSyncKeepsPeriodWhileHookBlocks(t *testing.T) {
 		if got := during.SYNCProducer.Sent - before.SYNCProducer.Sent; got != 9 {
 			t.Errorf("%d SYNCs sent in 95 ms while the hook blocked, want 9", got)
 		}
-		if during.OwnSYNCCoalesced != 8 {
-			t.Errorf("%d SYNCs coalesced, want 8", during.OwnSYNCCoalesced)
+		if got := during.TPDO[1].SyncsDropped; got != 8 {
+			t.Errorf("%d SYNCs coalesced, want 8", got)
 		}
 		if during.TPDO[1].Sent != before.TPDO[1].Sent {
 			t.Errorf("TPDO sent while its read hook blocked: %+v", during.TPDO[1])
@@ -110,8 +110,8 @@ func TestOwnSyncKeepsPeriodWhileHookBlocks(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
 		end := n.Stats()
-		if end.OwnSYNCCoalesced != 8 || end.TPDO[1].Sent-after.TPDO[1].Sent != end.SYNCProducer.Sent-after.SYNCProducer.Sent {
-			t.Errorf("after the release: %d coalesced, %d TPDOs for %d SYNCs", end.OwnSYNCCoalesced,
+		if end.TPDO[1].SyncsDropped != 8 || end.TPDO[1].Sent-after.TPDO[1].Sent != end.SYNCProducer.Sent-after.SYNCProducer.Sent {
+			t.Errorf("after the release: %d coalesced, %d TPDOs for %d SYNCs", end.TPDO[1].SyncsDropped,
 				end.TPDO[1].Sent-after.TPDO[1].Sent, end.SYNCProducer.Sent-after.SYNCProducer.Sent)
 		}
 		if err := n.Close(); err != nil {

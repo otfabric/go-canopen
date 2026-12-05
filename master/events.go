@@ -199,8 +199,15 @@ type dispatcher struct {
 	seq     uint64
 	dropped uint64
 	stop    bool
-	done    chan struct{}
+	cut     bool // deliver nothing more: close gave up waiting
+	calling bool // the handler runs
+	// abandoned counts handlers still running when close gave up.
+	abandoned uint64
+	done      chan struct{}
 }
+
+// closeTimeout is how long close waits for the queued events.
+const closeTimeout = time.Second
 
 func newDispatcher(h func(Event), maxLossy int, log *slog.Logger) *dispatcher {
 	if maxLossy <= 0 {
@@ -219,13 +226,21 @@ func (d *dispatcher) run() {
 		for len(d.q) == 0 && len(d.lq) == 0 && !d.stop {
 			d.cond.Wait()
 		}
-		ev, ok := d.nextLocked()
+		var ev Event
+		ok := false
+		if !d.cut {
+			ev, ok = d.nextLocked()
+		}
+		d.calling = ok && d.h != nil
 		d.mu.Unlock()
 		if !ok {
 			return
 		}
 		if d.h != nil {
 			callback.Do(d.log, "event handler", func() { d.h(ev) })
+			d.mu.Lock()
+			d.calling = false
+			d.mu.Unlock()
 		}
 	}
 }
@@ -314,9 +329,11 @@ func (d *dispatcher) droppedEvents() uint64 {
 }
 
 // close delivers the queued events, at most max of each queue, and
-// stops; every call waits for that. Called on the dispatcher's goroutine (the event handler closing
-// the master) it does not wait: the queued events are delivered when the
-// handler has returned.
+// stops; every call waits for that, at most closeTimeout: then the
+// events still queued are discarded and a handler still running is
+// abandoned, both counted. Called on the dispatcher's goroutine (the
+// event handler closing the master) it does not wait: the queued events
+// are delivered when the handler has returned.
 func (d *dispatcher) close() {
 	d.mu.Lock()
 	d.stop = true
@@ -325,5 +342,29 @@ func (d *dispatcher) close() {
 	if id := goid.ID(); id != 0 && d.runID.Load() == id {
 		return
 	}
-	<-d.done
+	t := time.NewTimer(closeTimeout)
+	defer t.Stop()
+	select {
+	case <-d.done:
+		return
+	case <-t.C:
+	}
+	d.mu.Lock()
+	if !d.cut {
+		d.cut = true
+		d.dropped += uint64(len(d.q) + len(d.lq))
+		d.q, d.lq = nil, nil
+		clear(d.waiting)
+		if d.calling {
+			d.abandoned++
+		}
+	}
+	d.mu.Unlock()
+}
+
+// abandonedHandlers returns how many handlers close abandoned.
+func (d *dispatcher) abandonedHandlers() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.abandoned
 }

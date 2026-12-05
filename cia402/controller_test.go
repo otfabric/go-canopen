@@ -87,6 +87,7 @@ func TestControllerGoToFromEveryState(t *testing.T) {
 				if s := td.state(); s != tg.to {
 					t.Fatalf("state %v, want %v", s, tg.to)
 				}
+				td.drive.settle()
 				// Every transition taken is one of the diagram.
 				td.log.mu.Lock()
 				defer td.log.mu.Unlock()

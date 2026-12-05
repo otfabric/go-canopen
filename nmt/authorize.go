@@ -45,6 +45,9 @@ type CommandEvent struct {
 	// [canopen.ErrLateDecision]).
 	Refused bool
 	Err     error
+	// LostBefore is the number of events the command handler did not get
+	// before this one: dropped from a full queue ([WithEventQueue]).
+	LostBefore uint64
 }
 
 // commandIDs numbers the commands of every slave of the process.
@@ -75,10 +78,14 @@ func (c *config) slaveOnly() error {
 // only refuse what they allow. It grants one command; the state a start
 // grants lasts until the next command, local change or reset.
 //
-// a runs on a goroutine of its own while the slave's goroutine waits:
-// meanwhile no other NMT command is executed (they wait in the
-// subscription, in order). Its context ends at [Slave.Close]; it has no
-// deadline. A decision that allows after Close refuses
+// a runs on a goroutine of its own while the slave's goroutine waits,
+// at most the handler timeout ([WithHandlerTimeout], default
+// [DefaultHandlerTimeout]): its context ends then, and at [Slave.Close].
+// A decision that does not come in time refuses
+// ([canopen.ErrLateDecision], SlaveStats.HandlerTimeouts) and is left
+// running; until it returns, the next commands are refused at once
+// (an error wrapping [canopen.ErrBusy], SlaveStats.HandlersSkipped). A
+// decision that allows after its context ended refuses
 // ([canopen.ErrLateDecision]); one that panics or calls runtime.Goexit
 // refuses ([canopen.ErrDecisionFailed]) and the slave goes on. a may
 // call [Slave.Close]. Only a Slave uses this option:
@@ -89,9 +96,13 @@ func WithAuthorizer(a Authorizer) Option { return func(c *config) { c.authorize 
 
 // WithCommandHandler calls h with the decision about every NMT command
 // addressed to a [Slave] (allowed or refused, with or without an
-// Authorizer), on the slave's goroutine before the command is executed
-// (h runs on a goroutine of its own while the slave waits, so it must
-// return at once). Nothing is queued or dropped; a panic or
-// runtime.Goexit in h is logged and changes nothing the slave does. Only
-// a Slave uses it (see [WithAuthorizer]).
+// Authorizer), made before the command is executed. h runs on a
+// goroutine of its own, one call at a time, in order; the slave does not
+// wait for it. Events wait in a bounded queue ([WithEventQueue]); when it
+// is full the oldest is dropped, counted (SlaveStats.EventsDropped) and
+// announced with the next event (CommandEvent.LostBefore). A panic or
+// runtime.Goexit in h is logged and changes nothing the slave does.
+// [Slave.Close] waits a bounded time for the queued events and abandons
+// a call still running (SlaveStats.HandlerAbandoned). Only a Slave uses
+// it (see [WithAuthorizer]).
 func WithCommandHandler(h func(CommandEvent)) Option { return func(c *config) { c.onCommand = h } }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-canbus"
@@ -52,29 +53,30 @@ func TestAddressFromDictionaryWide(t *testing.T) {
 // looking at Max and ran until the context ended. It now stops at Max,
 // and without Max fails with ErrFastscan beyond 127 devices.
 func TestFastscanAlwaysAcknowledged(t *testing.T) {
-	checkLeaks(t)
-	ports := testbus.Ports(t, 2)
-	m := startMaster(t, ports[0], WithFastscanTimeout(2*time.Millisecond))
-	responder(t, ports[1], func(f canbus.Frame) (canbus.Frame, bool) {
-		return frame(SlaveID, CmdIdentifySlave), Command(f.Data[0]) == CmdFastscan
-	})
-	ctx := ctxT(t)
-	got, err := m.Fastscan(ctx, FastscanOptions{Max: 3})
-	if err != nil || len(got) != 3 {
-		t.Fatalf("Max 3: %d addresses, %v", len(got), err)
-	}
-	for i, a := range got {
-		if a != (Address{Serial: uint32(i)}) {
-			t.Errorf("address %d: %v", i, a)
+	synctest.Test(t, func(t *testing.T) {
+		ports := testbus.Ports(t, 2)
+		m := startMaster(t, ports[0], WithFastscanTimeout(2*time.Millisecond))
+		responder(t, ports[1], func(f canbus.Frame) (canbus.Frame, bool) {
+			return frame(SlaveID, CmdIdentifySlave), Command(f.Data[0]) == CmdFastscan
+		})
+		ctx := ctxT(t)
+		got, err := m.Fastscan(ctx, FastscanOptions{Max: 3})
+		if err != nil || len(got) != 3 {
+			t.Fatalf("Max 3: %d addresses, %v", len(got), err)
 		}
-	}
-	start := time.Now()
-	got, err = m.Fastscan(ctx, FastscanOptions{})
-	if !errors.Is(err, ErrFastscan) || len(got) > maxDevices {
-		t.Fatalf("no Max: %d addresses, %v", len(got), err)
-	}
-	if ctx.Err() != nil {
-		t.Fatalf("ran into the context deadline after %v", time.Since(start))
-	}
-	t.Logf("no Max: %v, %d addresses", time.Since(start), len(got))
+		for i, a := range got {
+			if a != (Address{Serial: uint32(i)}) {
+				t.Errorf("address %d: %v", i, a)
+			}
+		}
+		start := time.Now()
+		got, err = m.Fastscan(ctx, FastscanOptions{})
+		if !errors.Is(err, ErrFastscan) || len(got) > maxDevices {
+			t.Fatalf("no Max: %d addresses, %v", len(got), err)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("ran into the context deadline after %v", time.Since(start))
+		}
+		t.Logf("no Max: %v, %d addresses", time.Since(start), len(got))
+	})
 }

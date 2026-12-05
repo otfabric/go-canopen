@@ -376,8 +376,9 @@ func TestAuthorizerFailures(t *testing.T) {
 	}
 }
 
-// TestAuthorizerLateAfterClose: a decision that allows after the server
-// was closed refuses: nothing is written.
+// TestAuthorizerLateAfterClose: Close does not wait for a pending
+// decision, and one that allows after the server was closed refuses:
+// nothing is written.
 func TestAuthorizerLateAfterClose(t *testing.T) {
 	checkLeaks(t)
 	buses := testbus.Ports(t, 2)
@@ -396,11 +397,10 @@ func TestAuthorizerLateAfterClose(t *testing.T) {
 	go func() { _ = srv.Close(); close(closed) }()
 	select {
 	case <-closed:
-		t.Fatal("Close returned while the decision was pending")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waits for the pending decision")
 	}
 	close(release)
-	<-closed
 	<-done
 	if v, _ := d.GetUint(idxU8, 0); v == 42 {
 		t.Error("a late allow after Close wrote the value")
@@ -479,7 +479,7 @@ func TestUnsetPathAllocations(t *testing.T) {
 	d := testDict(t)
 	m, r := newMachine(d, 1<<16, 16)
 	log := slog.New(slog.DiscardHandler)
-	m.guarded(log)
+	m.guarded(context.Background(), log)
 	up := muxFrame(ccsInitiateUpload<<5, idxU8, 0, 0)
 	down := muxFrame(ccsInitiateDownload<<5|3<<2|3, idxU8, 0, 5)
 	r.out = make([]frame, 0, 4)
@@ -488,5 +488,27 @@ func TestUnsetPathAllocations(t *testing.T) {
 	t.Logf("allocations: upload %.0f, download %.0f", upload, download)
 	if upload > allocsUpload || download > allocsDownload {
 		t.Errorf("allocations: upload %.0f (budget %d), download %.0f (budget %d)", upload, allocsUpload, download, allocsDownload)
+	}
+}
+
+// TestCloseAbandonsEventHandler: Close abandons an event handler that
+// blocks and counts it.
+func TestCloseAbandonsEventHandler(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var once atomic.Bool
+	c, s, _ := setup(t, []ServerOption{WithEvents(func(Event) {
+		if once.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	})})
+	go func() { _ = c.WriteUint8(ctxT(t), idxU8, 0, 1) }()
+	<-entered
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.Stats(); st.HandlerAbandoned != 1 {
+		t.Errorf("abandoned %d, want 1", st.HandlerAbandoned)
 	}
 }

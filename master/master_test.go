@@ -371,10 +371,10 @@ func TestBootRestartedByNewBootUp(t *testing.T) {
 	}
 	_ = r.m.SetBoot(5, &master.BootConfig{Entries: entries})
 	d := nettest.Dict(t, 5, nil)
-	// The first procedure is held in its 10th write until the node has
-	// entered Initialising for the reset (its SDO server is then
-	// disabled): the procedure cannot complete before the second boot-up
-	// message, whatever the scheduling.
+	// The first procedure is held in its 10th write until the node's
+	// reset has ended (the reset abandons the write: its SDO server does
+	// not wait for the hook): the procedure cannot complete before the
+	// second boot-up message, whatever the scheduling.
 	var writes atomic.Int32
 	mid, release := make(chan struct{}), make(chan struct{})
 	d.OnWrite(nettest.IdxParam, 0, func(*od.Variable, []byte) error {
@@ -389,9 +389,9 @@ func TestBootRestartedByNewBootUp(t *testing.T) {
 	<-mid
 	reset := make(chan error, 1)
 	go func() { reset <- n.Reset(nettest.Ctx(t), nmt.ResetCommunication) }()
-	nettest.Eventually(t, waitTimeout, "node initialising", func() bool { return n.State() == canopen.StateInitialising })
+	err := <-reset
 	close(release)
-	if err := <-reset; err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
 	r.rec.wait(t, "boot done", kind(master.EventBootDone, 5))

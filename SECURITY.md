@@ -151,7 +151,13 @@ report errors instead of panicking. Resource bounds:
   runs on a goroutine of its own while the service waits, so that a
   `runtime.Goexit` ends that goroutine and not the service's (a
   dictionary access that runs no hook or watcher of the application
-  stays on the service's goroutine; LIMITATIONS.md).
+  stays on the service's goroutine; LIMITATIONS.md). Since v0.10.0 none
+  of it runs on, or holds up, the goroutine that receives a peer's
+  frames, supervises other nodes or keeps time: handlers are delivered
+  through bounded queues whose losses are counted, the waits for
+  decisions, NMT handlers, clocks and the parameter store are bounded,
+  the USDO server's accesses are bounded by its session limit, and Close
+  abandons what still runs (ARCHITECTURE.md).
 - A closed service, node or master sends nothing: operations fail with
   `ErrClosed` (LIMITATIONS.md lists the single frames an application
   call may still complete).

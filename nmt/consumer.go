@@ -63,6 +63,11 @@ type HeartbeatEvent struct {
 	// detected. A consumer that processes frames late (a loaded system)
 	// still reports when they arrived.
 	Time time.Time
+	// LostBefore is the number of events the handler did not get before
+	// this one: dropped from a full queue ([WithEventQueue]). The state
+	// of every node is in [HeartbeatConsumer.Status] whatever the handler
+	// missed.
+	LostBefore uint64
 }
 
 // NodeStatus is what a [HeartbeatConsumer] knows of a node.
@@ -90,6 +95,12 @@ type HeartbeatConsumerStats struct {
 	Invalid  uint64 `json:"invalid"`  // malformed error control frames
 	BootUps  uint64 `json:"bootUps"`
 	Timeouts uint64 `json:"timeouts"`
+	// EventsDropped counts the events the handler did not get: dropped
+	// from a full queue, or still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handler calls still running when Close
+	// returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // HeartbeatConsumer receives the heartbeats and boot-up messages of all
@@ -116,6 +127,7 @@ type HeartbeatConsumer struct {
 	done     chan struct{} // closed by Close
 	stats    HeartbeatConsumerStats
 	unhook   func() // removes the 0x1016 write hook
+	notes    *notifier[HeartbeatEvent]
 }
 
 type hbNode struct {
@@ -148,6 +160,10 @@ func NewHeartbeatConsumer(bus canopen.Bus, opts ...Option) (*HeartbeatConsumer, 
 		changed:  make(chan struct{}),
 		done:     make(chan struct{}),
 	}
+	c.notes = newNotifier(&c.cfg, "heartbeat handler", cfg.onHeartbeat, func(e HeartbeatEvent, lost uint64) HeartbeatEvent {
+		e.LostBefore = lost
+		return e
+	})
 	if d := c.cfg.dict; d != nil {
 		if d.Object(od.IndexConsumerHeartbeat) == nil {
 			return nil, fmt.Errorf("nmt: consumer heartbeat time 0x1016: %w", canopen.AbortNoObject)
@@ -317,7 +333,7 @@ func (c *HeartbeatConsumer) Restart() {
 // supervision; with a dictionary it follows writes of 0x1016 from then on.
 func (c *HeartbeatConsumer) Start() error {
 	return c.lc.Start(func(context.Context) (func(context.Context), error) {
-		sub, err := c.bus.Subscribe(errorControlFilter())
+		sub, err := c.bus.Subscribe(errorControlFilter(), canbus.WithOverflow(canbus.DropOldest))
 		if err != nil {
 			return nil, fmt.Errorf("nmt: subscribe: %w", err)
 		}
@@ -453,9 +469,7 @@ func (c *HeartbeatConsumer) emit(evs []HeartbeatEvent) {
 		default:
 			c.cfg.log.Debug("heartbeat event", "kind", e.Kind.String(), "node", int(e.Node), "state", e.State.String())
 		}
-		if h := c.cfg.onHeartbeat; h != nil {
-			callback.Do(c.cfg.log, "heartbeat handler", func() { h(e) })
-		}
+		c.notes.emit(e)
 	}
 }
 
@@ -555,6 +569,7 @@ func (c *HeartbeatConsumer) Close() error {
 	c.unhook = nil
 	c.mu.Unlock()
 	c.lc.Close()
+	c.notes.close()
 	if unhook != nil {
 		unhook()
 	}
@@ -564,6 +579,9 @@ func (c *HeartbeatConsumer) Close() error {
 // Stats returns the counters.
 func (c *HeartbeatConsumer) Stats() HeartbeatConsumerStats {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stats
+	st := c.stats
+	c.mu.Unlock()
+	q := c.notes.stats()
+	st.EventsDropped, st.HandlerAbandoned = q.Dropped+q.Discarded, q.Abandoned
+	return st
 }

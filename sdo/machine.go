@@ -3,6 +3,7 @@
 package sdo
 
 import (
+	"context"
 	"encoding/binary"
 	"log/slog"
 
@@ -38,7 +39,7 @@ type machine struct {
 	// they do): it reports whether the access returned normally (else it
 	// fails with AbortGeneral).
 	guard func(callback.Caller) bool
-	acc   access // the dictionary access in progress
+	acc   *access // the dictionary access in progress; replaced when abandoned
 	g     callback.Guard
 	out   func(frame) error
 	// decide, when set, is the Authorizer of the server: it decides a
@@ -368,8 +369,11 @@ func (m *machine) initDownloadSize(sized bool, size uint32) bool {
 
 // access is a dictionary access of the transfer as a callback.Caller,
 // kept in the machine so that guarding it allocates nothing.
+// An abandoned access keeps its own: its goroutine may still write it.
 type access struct {
-	m     *machine
+	d     *od.Dictionary
+	index uint16
+	sub   uint8
 	write bool
 	data  []byte // written, or read
 	err   error
@@ -377,9 +381,9 @@ type access struct {
 
 func (a *access) Call() {
 	if a.write {
-		a.err = a.m.d.Write(a.m.index, a.m.sub, a.data)
+		a.err = a.d.Write(a.index, a.sub, a.data)
 	} else {
-		a.data, a.err = a.m.d.Read(a.m.index, a.m.sub)
+		a.data, a.err = a.d.Read(a.index, a.sub)
 	}
 }
 
@@ -387,11 +391,20 @@ func (a *access) Call() {
 // hook or watcher of the application runs on a goroutine of its own
 // (callback.Guard), one that runs none on the server's goroutine,
 // without the hand-off; both are logged on log when they do not return
-// normally.
-func (m *machine) guarded(log *slog.Logger) {
+// normally. When ctx (the server's: Close) ends while a hook runs, the
+// hook is abandoned: it goes on on its own goroutine, the dictionary
+// refuses its writes, and the access fails.
+func (m *machine) guarded(ctx context.Context, log *slog.Logger) {
 	m.guard = func(c callback.Caller) bool {
 		if odcode.Runs(m.d, m.index, m.sub, m.acc.write) {
-			return m.g.Do(log, "dictionary hook", c)
+			fail, r := m.g.CallCtx(ctx, "dictionary hook", c)
+			if r == callback.Abandoned {
+				m.st.abandoned.Add(1)
+				m.acc = new(access) // the abandoned goroutine keeps the old one
+				return false
+			}
+			fail.Report(log)
+			return fail == nil
 		}
 		fail := callback.Inline("dictionary hook", func() { c.Call() })
 		fail.Report(log)
@@ -401,12 +414,15 @@ func (m *machine) guarded(log *slog.Logger) {
 
 // do runs the access, guarded when the machine has a guard.
 func (m *machine) do(write bool, data []byte) ([]byte, error) {
-	a := &m.acc
-	a.m, a.write, a.data, a.err = m, write, data, nil
+	if m.acc == nil {
+		m.acc = new(access)
+	}
+	a := m.acc
+	a.d, a.index, a.sub, a.write, a.data, a.err = m.d, m.index, m.sub, write, data, nil
 	if m.guard == nil {
 		a.Call()
 	} else if !m.guard(a) {
-		a.data, a.err = nil, canopen.AbortGeneral
+		return nil, canopen.AbortGeneral // a may be the abandoned access: not touched
 	}
 	data, err := a.data, a.err
 	a.data, a.err = nil, nil

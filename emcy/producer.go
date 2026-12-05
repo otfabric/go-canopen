@@ -38,6 +38,25 @@ type config struct {
 	ldev      uint8
 	ciaSpec   uint16
 	clock     func() time.Time
+	queue     int
+}
+
+// DefaultEventQueue is how many events wait at most for the handler of a
+// [Consumer] ([WithEventQueue]).
+const DefaultEventQueue = 256
+
+// WithEventQueue sets how many events wait at most for the handler of a
+// [Consumer] (default [DefaultEventQueue]; a value below 1 is 1). An
+// event that finds the queue full replaces the oldest waiting one, which
+// is counted (ConsumerStats.EventsDropped) and announced with the next
+// event the handler gets (Event.LostBefore).
+func WithEventQueue(n int) Option { return func(c *config) { c.queue = max(n, 1) } }
+
+func (c *config) queueSize() int {
+	if c.queue <= 0 {
+		return DefaultEventQueue
+	}
+	return c.queue
 }
 
 func newConfig(opts []Option) config {
@@ -82,11 +101,17 @@ func WithInhibit(d time.Duration) Option { return func(c *config) { c.inhibit, c
 func WithHistory(n int) Option { return func(c *config) { c.history, c.histSet = n, true } }
 
 // WithHandler calls h for every emergency message a [Consumer] receives,
-// on its goroutine, one call at a time; h must not block for long. The
+// in order, one call at a time, on a goroutine of the consumer's own:
+// never on the goroutine receiving the messages, which goes on while h
+// runs (the messages wait in a bounded queue, [WithEventQueue]; a message
+// lost on the way is announced with the next one, Event.LostBefore). The
 // event is the handler's own (its FD message is a copy). The handler may
-// call the consumer's methods, and [Consumer.Close], which then does not
-// wait for that goroutine. A handler that does not return normally is
-// logged with its stack, and the next message is delivered.
+// call the consumer's methods, and [Consumer.Close], which then returns
+// at once. Close waits at most one second for the
+// queued messages; past it a handler still running is left running and
+// counted (ConsumerStats.HandlerAbandoned). A handler that does not
+// return normally is logged with its stack, and the next message is
+// delivered.
 func WithHandler(h func(Event)) Option { return func(c *config) { c.handler = h } }
 
 // WithProducer makes a [Consumer] receive the emergency messages of a node
@@ -122,7 +147,10 @@ func WithFDInfo(logicalDevice uint8, ciaSpec uint16) Option {
 
 // WithFDClock sets the clock whose time a CANopen FD [Producer] puts into
 // its messages (TIME_OF_DAY; default: none, the field is 0). A time
-// outside the TIME_OF_DAY range is sent as 0.
+// outside the TIME_OF_DAY range is sent as 0. The clock runs on a
+// goroutine of its own, at most one call at a time: one that does not
+// return normally or within [DefaultClockTimeout] gives time 0 and is
+// counted (ProducerStats.ClockFailures).
 func WithFDClock(now func() time.Time) Option { return func(c *config) { c.clock = now } }
 
 // maxQueue bounds the messages waiting for the inhibit time.
@@ -135,7 +163,16 @@ type ProducerStats struct {
 	Suppressed uint64 `json:"suppressed"` // messages not sent: COB-ID invalid
 	Dropped    uint64 `json:"dropped"`    // messages lost: queue full, or pending at Close
 	Errors     uint64 `json:"errors"`     // send failures
+	// ClockFailures counts the calls of the clock of [WithFDClock] that
+	// did not return normally, took longer than [DefaultClockTimeout], or
+	// were not made because an earlier one still ran: the message carries
+	// time 0.
+	ClockFailures uint64 `json:"clockFailures"`
 }
+
+// DefaultClockTimeout is how long a [Producer] waits for the clock of
+// [WithFDClock].
+const DefaultClockTimeout = 10 * time.Millisecond
 
 // Producer is a node's emergency producer (CiA 301 7.2.7). It keeps the
 // set of active errors and the error register derived from it, records
@@ -169,6 +206,7 @@ type Producer struct {
 	dictH   bool // the dictionary has 0x1003
 	stats   ProducerStats
 	unhook  []func() // removes the dictionary hooks
+	clock   callback.Slot
 }
 
 // NewProducer returns the emergency producer of a node. Options:
@@ -334,10 +372,16 @@ func (p *Producer) frame(cob canopen.COBID, o outMsg) canbus.Frame {
 		fm = &FDMessage{LogicalDevice: p.cfg.ldev, CiASpec: p.cfg.ciaSpec, Code: o.m.Code, Register: o.m.Register, Specific: o.m.MSEF}
 		if clock := p.cfg.clock; clock != nil {
 			// The clock is the application's: when it does not return
-			// normally the time is 0.
+			// normally or in time the time is 0.
 			var now time.Time
-			if callback.Do(p.cfg.log, "clock", func() { now = clock() }) {
+			fail, r := p.clock.Call(context.Background(), DefaultClockTimeout, "clock", callback.Func(func() { now = clock() }))
+			if r == callback.Returned && fail == nil {
 				fm.Time, _ = timestamp.FromTime(now)
+			} else {
+				fail.Report(p.cfg.log)
+				p.mu.Lock()
+				p.stats.ClockFailures++
+				p.mu.Unlock()
 			}
 		}
 	}

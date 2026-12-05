@@ -95,7 +95,8 @@ func WithGroups(groups ...Address) Option {
 }
 
 // WithMaxSessions limits the transfers a [Server] runs at once (default
-// 16); one more is refused with [AbortBusy].
+// 16), and the accesses that run the application's code (Authorizer,
+// hooks) at once; one more of either is refused with [AbortBusy].
 func WithMaxSessions(n int) Option { return func(c *config) { c.sessions = n } }
 
 // WithMaxSize limits the size of a download a [Server] accepts and of an

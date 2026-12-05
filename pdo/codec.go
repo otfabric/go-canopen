@@ -11,7 +11,7 @@ import (
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
-	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/goid"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -189,6 +189,20 @@ func (s *Sender) Send(ctx context.Context, values ...any) error {
 type ListenerStats struct {
 	Received uint64 `json:"received"` // PDOs decoded and delivered
 	Errors   uint64 `json:"errors"`   // PDOs that could not be decoded (too short)
+	// Lost counts PDOs the transport or the subscription dropped before
+	// the listener received them (canbus.Frame.LostBefore).
+	Lost uint64 `json:"lost"`
+	// EventsDropped counts decoded PDOs the handler did not get: dropped
+	// because its queue was full, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers still running when Close returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+}
+
+// listened is a decoded PDO waiting for the handler of a Listener.
+type listened struct {
+	f    canbus.Frame
+	vals []Value
 }
 
 // Listener receives a remote node's PDO and delivers its decoded values:
@@ -199,6 +213,7 @@ type Listener struct {
 	dec     *Decoder
 	handler func(f *canbus.Frame, values []Value)
 	log     *slog.Logger
+	q       *deliver.Queue[listened]
 
 	mu      sync.Mutex
 	sub     *canbus.Subscription
@@ -208,18 +223,29 @@ type Listener struct {
 	wg      sync.WaitGroup
 	runID   atomic.Uint64 // identifier of the listener goroutine
 
-	received, errors atomic.Uint64
+	received, errors, lost atomic.Uint64
 }
 
 // NewListener returns a listener for PDOs on a COB-ID. The handler is
-// called from the listener goroutine with each received frame and its
-// decoded values, one call at a time; it must not block for long, may
-// call the listener's methods and may call [Listener.Close]. A handler
-// that does not return normally is logged with its stack, and the
-// listener goes on. Of the options only [WithLogger] applies.
+// called with each received frame and its decoded values, in order, one
+// call at a time, on a goroutine of its own: the listener does not wait
+// for it. At most [WithEventQueue] PDOs wait for it; when the queue is
+// full the oldest is dropped and counted (ListenerStats.EventsDropped).
+// The frame's LostBefore counts the PDOs lost before it: dropped by the
+// transport, the subscription or the queue. The handler may call the
+// listener's methods and [Listener.Close]. A handler that does not
+// return normally is logged with its stack, and the listener goes on.
+// Of the options only [WithLogger] and [WithEventQueue] apply.
 func NewListener(bus canopen.Bus, cob canopen.COBID, dec *Decoder, handler func(f *canbus.Frame, values []Value), opts ...Option) *Listener {
 	o := buildOptions(opts)
-	return &Listener{bus: bus, cob: cob, dec: dec, handler: handler, log: o.log, done: make(chan struct{})}
+	l := &Listener{bus: bus, cob: cob, dec: dec, handler: handler, log: o.log, done: make(chan struct{})}
+	if handler != nil {
+		l.q = deliver.New("listener handler", o.queueSize(), o.log, func(v listened, lost uint64) {
+			v.f.LostBefore += lost
+			handler(&v.f, v.vals)
+		})
+	}
+	return l
 }
 
 // Start subscribes to the COB-ID and starts the listener goroutine.
@@ -232,7 +258,7 @@ func (l *Listener) Start() error {
 	if l.started {
 		return nil
 	}
-	s, err := l.bus.Subscribe(canbus.WithFilters(filter(l.cob, canbus.RemoteDataOnly)))
+	s, err := l.bus.Subscribe(canbus.WithFilters(filter(l.cob, canbus.RemoteDataOnly)), canbus.WithOverflow(canbus.DropOldest))
 	if err != nil {
 		return err
 	}
@@ -252,6 +278,7 @@ func (l *Listener) run(s *canbus.Subscription) {
 		case <-s.Done():
 			return
 		case f := <-s.Frames():
+			l.lost.Add(f.LostBefore)
 			vals, err := l.dec.Decode(f.Payload())
 			if err != nil {
 				l.errors.Add(1)
@@ -259,8 +286,8 @@ func (l *Listener) run(s *canbus.Subscription) {
 				continue
 			}
 			l.received.Add(1)
-			if l.handler != nil {
-				callback.Do(l.log, "listener handler", func() { l.handler(&f, vals) })
+			if l.q != nil {
+				l.q.Push(listened{f: f, vals: vals})
 			}
 		}
 	}
@@ -290,14 +317,16 @@ func (l *Listener) Request(ctx context.Context) error {
 
 // Stats returns a snapshot of the counters.
 func (l *Listener) Stats() ListenerStats {
-	return ListenerStats{Received: l.received.Load(), Errors: l.errors.Load()}
+	q := l.q.Stats()
+	return ListenerStats{Received: l.received.Load(), Errors: l.errors.Load(), Lost: l.lost.Load(),
+		EventsDropped: q.Dropped + q.Discarded, HandlerAbandoned: q.Abandoned}
 }
 
 // Close stops the listener and waits for its goroutine. It is safe to
-// call more than once and from several goroutines: every call returns
-// only when the goroutine has ended. Called from the listener's handler
-// it does not wait for that goroutine, which ends when the handler
-// returns.
+// call more than once and from several goroutines, and from the
+// handler. It waits at most one second for the queued PDOs to be
+// delivered, then discards them and abandons a handler still running
+// (both counted).
 func (l *Listener) Close() error {
 	l.mu.Lock()
 	if !l.closed {
@@ -310,6 +339,9 @@ func (l *Listener) Close() error {
 	l.mu.Unlock()
 	if id := goid.ID(); id == 0 || l.runID.Load() != id {
 		l.wg.Wait()
+	}
+	if l.q != nil {
+		l.q.Close(0)
 	}
 	return nil
 }

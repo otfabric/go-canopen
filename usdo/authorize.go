@@ -156,6 +156,9 @@ type Event struct {
 	SubIndex uint8
 	Code     AbortCode
 	Err      error
+	// LostBefore is how many events the handler's queue dropped since the
+	// event before this one ([WithEvents]).
+	LostBefore uint64
 }
 
 // WithAuthorizer makes a [Server] ask a before every transfer accesses
@@ -172,8 +175,8 @@ type Event struct {
 // dictionary make and can only refuse what they allow. It grants one
 // transfer.
 //
-// a runs on a goroutine of its own while the server's goroutine waits:
-// meanwhile the server answers no client. Its context ends at the
+// a runs on the goroutine of the transfer's access (see [Server]): the
+// server goes on answering the other clients and sessions. Its context ends at the
 // server's timeout ([WithTimeout]) and at [Server.Close]. A decision
 // that allows after that refuses (canopen.ErrLateDecision, answered with
 // [AbortTimeout]); one that panics or calls runtime.Goexit refuses
@@ -181,11 +184,12 @@ type Event struct {
 // Only a Server uses it: [NewClient] fails with it.
 func WithAuthorizer(a Authorizer) Option { return func(c *config) { c.authorize = a } }
 
-// WithEvents makes a [Server] report its [Event]s to h, synchronously on
-// the server's goroutine (h runs on a goroutine of its own while the
-// server waits, so it must return at once). Nothing is queued or
-// dropped. A panic or runtime.Goexit in h is logged and changes nothing
-// the server does. Only a Server uses it: [NewClient] fails with it.
+// WithEvents makes a [Server] report its [Event]s to h, in order, on a
+// goroutine of its own: the server does not wait for h. At most 256
+// events wait for h; when the queue is full the oldest is dropped,
+// counted (ServerStats.EventsDropped) and reported in the next event
+// delivered (Event.LostBefore). A panic or runtime.Goexit in h is logged
+// and changes nothing the server does. Only a Server uses it: [NewClient] fails with it.
 func WithEvents(h func(Event)) Option { return func(c *config) { c.events = h } }
 
 // errServerOnly is the error of NewClient given a server's option.

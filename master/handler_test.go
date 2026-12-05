@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/nettest"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/master"
@@ -30,10 +31,10 @@ func bootUp(t *testing.T, r *rig, node canopen.NodeID) {
 	}
 }
 
-// TestMasterEveryCloseWaits: while the event handler is running, no
-// Close returns, a second one no more than the first; all return when
-// the handler has returned.
-func TestMasterEveryCloseWaits(t *testing.T) {
+// TestMasterCloseBoundsHandler (C11): while the event handler blocks,
+// every Close returns after at most one second, counting the handler as
+// abandoned and the events still queued as dropped.
+func TestMasterCloseBoundsHandler(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entered, held := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(held) })
@@ -47,22 +48,27 @@ func TestMasterEveryCloseWaits(t *testing.T) {
 		}))
 		bootUp(t, r, 5)
 		<-entered
+		bootUp(t, r, 6) // queued behind the blocked handler
+		synctest.Wait()
 		const callers = 3
 		returned := make(chan struct{}, callers)
+		start := time.Now()
 		for range callers {
 			go func() {
 				_ = r.m.Close()
 				returned <- struct{}{}
 			}()
 		}
-		synctest.Wait()
-		if n := len(returned); n != 0 {
-			t.Fatalf("%d of %d Close calls returned while the event handler was running", n, callers)
-		}
-		release()
 		for range callers {
 			<-returned
 		}
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("Close returned after %v, want at most 1s", d)
+		}
+		if st := r.m.Stats(); st.HandlerAbandoned != 1 || st.EventsDropped == 0 {
+			t.Errorf("handler abandoned %d, events dropped %d: want 1 and the queued event", st.HandlerAbandoned, st.EventsDropped)
+		}
+		release()
 	})
 }
 
@@ -130,6 +136,7 @@ func TestEventHandlerDoesNotReturnNormally(t *testing.T) {
 	case <-time.After(waitTimeout):
 		t.Fatal("no event after the handler did not return normally")
 	}
+	callback.SettleLogs(waitTimeout)
 	mu.Lock()
 	entries := buf.String()
 	mu.Unlock()

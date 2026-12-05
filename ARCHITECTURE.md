@@ -117,30 +117,76 @@ Every long-running service follows one pattern:
   goroutines: every call returns only when the goroutine has ended. After
   it the service sends nothing and its operations fail with `ErrClosed`;
   what was in progress ends with `ErrClosed` (LIMITATIONS.md lists the
-  single frames that are still sent).
-- Handlers (`WithHandler`, `WithHeartbeatHandler`, ...) run on the
-  service's goroutine, one call at a time, and must not block for long.
-  A handler may call the service's methods, and `Close`: a `Close`
-  called on the service's own goroutine does not wait for it (the
-  goroutine is recognised by its identifier, `internal/goid`), while a
-  `Close` on any other goroutine waits until the handler has returned.
-- Application code the library calls (handlers, decisions, dictionary
-  hooks and watchers run by a service, the logger) is called through
-  `internal/callback`, on a goroutine of its own while the service's
-  goroutine waits for it (since v0.7.0); that goroutine reports the
-  service goroutine's identifier (`goid.ActFor`), so that a `Close` from
-  the callback still does not wait for itself. When the callback panics
-  or calls `runtime.Goexit` it is stopped there and logged with its
-  stack, with none of the service's state locks held, and the service
-  goes on. A dictionary access that runs no hook or watcher of the
-  application stays on the service's goroutine: package `od` answers,
-  through `internal/odcode`, whether an access does, counting as the
-  library's own the hooks and watchers marked with `callback.Library`
-  (the PDO, heartbeat, SYNC, TIME and EMCY services' watchers, and a
-  node's SYNC handler). A decision (`callback.Decide`) that panics or
-  calls `runtime.Goexit` refuses
-  (`ErrDecisionFailed`), and so does one that allows after its context
-  ended (`ErrLateDecision`).
+  single frames that are still sent). Since v0.10.0 its wait for the
+  application's code is bounded: a handler, hook, decision, clock or
+  store call still running is abandoned (it goes on on its own
+  goroutine, the dictionary refuses the writes it makes from then on,
+  `callback.IsAbandoned`) and counted (`HandlerAbandoned`, `Abandoned`),
+  and queued events are delivered for at most one second
+  (`deliver.DefaultCloseTimeout`).
+- Handlers (`WithHandler`, `WithHeartbeatHandler`, ...) never run on the
+  goroutine that receives frames, supervises or keeps time (since
+  v0.10.0). Each service hands its events to a delivery queue
+  (`internal/deliver`): one goroutine per queue calls the handler, one
+  call at a time, in order; the queue is bounded (`WithEventQueue`,
+  `DefaultEventQueue`), and when full it drops its oldest event, counts
+  it (`EventsDropped`) and announces it with the next delivered event
+  (`LostBefore`). A handler may call the service's methods, and `Close`,
+  which then does not wait for it (the goroutine is recognised by its
+  identifier, `internal/goid`).
+- Application code the service must wait for (a decision, a transition,
+  reset or boot-up handler of the NMT slave, a dictionary hook run by a
+  service, a clock, a store transaction) is called through
+  `internal/callback` on a goroutine of its own, with a bounded wait:
+  the NMT slave's handlers and Authorizer `nmt.WithHandlerTimeout`; the
+  PDO, EMCY and TIME clocks `DefaultClockTimeout`; the parameter store
+  `node.WithStoreTimeouts` (an abandoned transaction is
+  `ErrStoreUncertain`, and keeps the store's reservation until it
+  returns); a dictionary hook the service's `Close`. A call abandoned in
+  its slot (`callback.Slot`) is not made again until it returned; the
+  next calls are skipped and counted. That goroutine reports the service
+  goroutine's identifier (`goid.ActFor`), so that a `Close` from the
+  callback still does not wait for itself. When the callback panics or
+  calls `runtime.Goexit` it is stopped there and logged with its stack,
+  with none of the service's state locks held, and the service goes on.
+  A dictionary access that runs no hook of the application stays on the
+  service's goroutine: package `od` answers, through `internal/odcode`,
+  whether an access does, counting as the library's own the hooks and
+  watchers marked with `callback.Library` (the PDO, heartbeat, SYNC,
+  TIME and EMCY services' watchers, and a node's SYNC handler). A
+  decision (`callback.Decide`) that panics or calls `runtime.Goexit`
+  refuses (`ErrDecisionFailed`), and so does one that allows after its
+  context ended (`ErrLateDecision`).
+- Where application code would otherwise share a goroutine with other
+  peers' traffic, the service splits it: an RPDO writes its mapped
+  objects on a goroutine of its own, so its deadline monitoring (EMCY
+  0x8250) goes on, and a PDO that waits is replaced by the next one
+  (`RPDOStats.Coalesced`); the USDO server runs each access on a
+  goroutine of its own, at most `WithMaxSessions` at a time; a node's
+  received SYNC is handed to each PDO (`QueueSync`), so one PDO's hook
+  delays no other PDO.
+- Dictionary watchers run on a goroutine of the dictionary's own
+  (`od` notifier), never on the writer's; a sub-object that changes
+  again before its watchers ran is delivered once with its latest value
+  (`od.WatcherStats.Coalesced`), so what waits is bounded by the
+  dictionary's size. `Dictionary.SyncWatchers` waits for the changes
+  made before it.
+- The logger of every service is wrapped (`callback.Logger`): records
+  are handed to a goroutine of their own through a bounded queue and
+  never block the caller; records dropped there are counted
+  (`node.Stats.LogsDropped`).
+- Every bus subscription states its overflow policy (go-canbus v0.12.0,
+  whose default is DropOldest). Request/response protocols, whose state
+  expects the oldest frame waiting (SDO server and client, USDO server
+  and client, LSS master and slave), use DropNewest: a frame that finds
+  the queue full is the one dropped, and the protocol's timeout or abort
+  handles it. Latest-state streams (NMT commands and heartbeats, node
+  guarding, SYNC, TIME, EMCY, RPDO, MPDO, the TPDO's remote requests,
+  the PDO listener, the master's error-control monitor) use DropOldest,
+  and the services count the frames the bus reports lost before a
+  delivered frame (`Frame.LostBefore`: `RPDOStats.Dropped`,
+  `emcy.ConsumerStats.Dropped`, `mpdo.ConsumerStats.Lost`,
+  `pdo.ListenerStats.Lost`, and the events' `LostBefore`).
 - The services with one goroutine share their Start/Close state
   (`internal/lifecycle`).
 - `Stats()` returns a JSON-taggable snapshot of counters

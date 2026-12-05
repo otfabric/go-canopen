@@ -112,9 +112,9 @@
 //
 // A [Server] asks the application about every transfer before it
 // accesses the dictionary ([WithAuthorizer]) and reports the facts of
-// every transfer ([WithEvents]). The dictionary's hooks and watchers run
-// on a goroutine of their own while the server waits: one that panics or
+// every transfer ([WithEvents]). The dictionary's hooks run on a
+// goroutine of their own while the server waits: one that panics or
 // calls runtime.Goexit aborts its transfer with canopen.AbortGeneral, and
-// the server goes on. An SDO request names no client: its COB-ID is all
+// the server goes on; [Server.Close] abandons one still running. An SDO request names no client: its COB-ID is all
 // the server knows of the sender.
 package sdo

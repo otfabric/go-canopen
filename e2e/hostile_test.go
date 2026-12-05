@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-canbus"
@@ -1050,26 +1051,35 @@ func lssAnswer(cs lss.Command, v uint32) canbus.Frame {
 // TestHostileLSS runs the master's LSS service against unsolicited,
 // duplicate and always-acknowledging slave answers.
 func TestHostileLSS(t *testing.T) {
+	// The unsolicited answers must all have reached the master before the
+	// first inquiry: LSS answers carry no request reference, so one still
+	// in transit when the inquiry is sent is its answer as far as the
+	// protocol can tell. A sleep did not guarantee that on a loaded host;
+	// in a bubble synctest.Wait returns once every frame is delivered.
 	t.Run("answers without a request", func(t *testing.T) {
-		h := newHNet(t, false)
-		m := h.victimMaster(t)
-		for i := range 200 {
-			h.raw(t, lssAnswer(lss.CmdInquireVendor, 0xBAD00000+uint32(i)), lssAnswer(lss.CmdIdentifySlave, 0))
-		}
-		time.Sleep(20 * time.Millisecond)
-		// No slave: every inquiry must time out, not return a stale value.
-		for range 3 {
-			err := prompt(t, "inquire", func(ctx context.Context) error {
-				v, err := m.LSS().Inquire(ctx, lss.PartVendor)
-				if err == nil {
-					t.Errorf("inquiry without a slave returned 0x%08X", v)
-				}
-				return err
-			})
-			if !errors.Is(err, canopen.ErrTimeout) {
-				t.Errorf("want a timeout, got %v", err)
+		synctest.Test(t, func(t *testing.T) {
+			vb := virtual.New(virtual.Config{Name: "hostile"})
+			t.Cleanup(func() { _ = vb.Close() })
+			h := &hnet{vb: vb} // the bubble checks for leaks
+			m := h.victimMaster(t)
+			for i := range 200 {
+				h.raw(t, lssAnswer(lss.CmdInquireVendor, 0xBAD00000+uint32(i)), lssAnswer(lss.CmdIdentifySlave, 0))
 			}
-		}
+			synctest.Wait()
+			// No slave: every inquiry must time out, not return a stale value.
+			for range 3 {
+				err := prompt(t, "inquire", func(ctx context.Context) error {
+					v, err := m.LSS().Inquire(ctx, lss.PartVendor)
+					if err == nil {
+						t.Errorf("inquiry without a slave returned 0x%08X", v)
+					}
+					return err
+				})
+				if !errors.Is(err, canopen.ErrTimeout) {
+					t.Errorf("want a timeout, got %v", err)
+				}
+			}
+		})
 	})
 
 	t.Run("duplicate answers", func(t *testing.T) {

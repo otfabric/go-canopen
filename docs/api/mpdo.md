@@ -82,6 +82,12 @@ const (
 Object ranges of the scanner and dispatcher lists (CiA 301).
 
 ```go
+const DefaultEventQueue = 64
+```
+
+DefaultEventQueue is how many events wait at most for each handler of a [Consumer](#type-consumer), unless [WithEventQueue](#func-witheventqueue) sets another size.
+
+```go
 const EMCYDAMNoObject uint16 = 0x8230
 ```
 
@@ -226,7 +232,7 @@ NewConsumer returns the MPDO consumer of RPDO n (1..512) of d. It installs the M
 func (c *Consumer) Close() error
 ```
 
-Close stops the goroutine, waits for it and removes the hooks and the watcher. It is safe to call more than once and from several goroutines: every call returns only when the goroutine has ended. Called from a handler of the consumer it does not wait for that goroutine, which ends when the handler returns.
+Close stops the goroutine, waits for it and removes the hooks and the watcher. It is safe to call more than once and from several goroutines, and from a handler or hook. A write whose dictionary hook still runs is abandoned (it goes on on its own goroutine, the dictionary refuses its writes) and counted (ConsumerStats.Abandoned). Close waits at most one second for the queued events of the handlers, then discards them and abandons a handler still running (counted).
 
 #### func (Consumer) Mode
 
@@ -282,6 +288,16 @@ type ConsumerStats struct {
 	NotMappable   uint64 `json:"notMappable"`   // values for an object that is not PDO-mappable or not writable
 	WriteErrors   uint64 `json:"writeErrors"`   // values the dictionary refused
 	Applied       uint64 `json:"applied"`       // values written
+	// Lost counts MPDOs the transport or the subscription dropped before
+	// the consumer received them (canbus.Frame.LostBefore).
+	Lost uint64 `json:"lost"`
+	// Abandoned counts the writes whose hooks Close did not wait for.
+	Abandoned uint64 `json:"abandoned"`
+	// EventsDropped counts the events of the handlers dropped because
+	// their queue was full, or discarded by Close; HandlerAbandoned the
+	// handlers still running when Close returned.
+	EventsDropped    uint64 `json:"eventsDropped"`
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 
@@ -364,6 +380,9 @@ type Event struct {
 	SubIndex uint8  `json:"subIndex"`
 	// Data is the value written.
 	Data []byte `json:"data"`
+	// LostBefore is how many events the handler's queue dropped since the
+	// event before this one ([WithReceiveHandler]).
+	LostBefore uint64 `json:"lostBefore,omitempty"`
 }
 ```
 
@@ -462,7 +481,15 @@ Option configures a [Producer](#type-producer) or a [Consumer](#type-consumer).
 func WithErrorHandler(f func(pdo.ErrorEvent)) Option
 ```
 
-WithErrorHandler sets the function a [Consumer](#type-consumer) reports the emergencies 0x8230 (EMCYDAMNoObject) and 0x8210 (pdo.EMCYPDOLength) to, once when one appears (Active true) and once when it is resolved. The PDO field is the RPDO number. It is called from the service goroutine, one call at a time, and must not block for long: no MPDO is received while it runs. It may call the consumer's methods, and [Consumer.Close](#func-consumer-close), which then does not wait for that goroutine. A handler that does not return normally is logged with its stack, and the consumer goes on.
+WithErrorHandler sets the function a [Consumer](#type-consumer) reports the emergencies 0x8230 (EMCYDAMNoObject) and 0x8210 (pdo.EMCYPDOLength) to, once when one appears (Active true) and once when it is resolved. The PDO field is the RPDO number. It is called in order, one call at a time, on a goroutine of its own: the consumer does not wait for it. At most [WithEventQueue](#func-witheventqueue) events wait for it; when the queue is full the oldest is dropped, counted (ConsumerStats.EventsDropped) and reported in the next event delivered (LostBefore). It may call the consumer's methods and [Consumer.Close](#func-consumer-close). A handler that does not return normally is logged with its stack, and the consumer goes on.
+
+#### func WithEventQueue
+
+```go
+func WithEventQueue(n int) Option
+```
+
+WithEventQueue sets how many events wait at most for each handler of a [Consumer](#type-consumer) (default DefaultEventQueue; a value below 1 is 1).
 
 #### func WithLogger
 
@@ -478,7 +505,7 @@ WithLogger sets the logger (default: discard).
 func WithReceiveHandler(f func(Event)) Option
 ```
 
-WithReceiveHandler sets a function a [Consumer](#type-consumer) calls, from its goroutine, after it has written a received value to the dictionary. The rules of [WithErrorHandler](#func-witherrorhandler) apply; the event's Data is the handler's own.
+WithReceiveHandler sets a function a [Consumer](#type-consumer) calls after it has written a received value to the dictionary. The rules of [WithErrorHandler](#func-witherrorhandler) apply, with a queue of its own; the event's Data is the handler's own.
 
 ### type Producer
 

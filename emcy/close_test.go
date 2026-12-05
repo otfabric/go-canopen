@@ -15,6 +15,7 @@ import (
 
 	"github.com/otfabric/go-canbus/virtual"
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 )
 
@@ -160,6 +161,7 @@ func TestConsumerHandler(t *testing.T) {
 		t.Fatal("the second message was not delivered, or Close called from the handler did not return")
 	}
 	_ = c.Close()
+	waitEntries(func() string { mu.Lock(); defer mu.Unlock(); return buf.String() }, 1)
 	mu.Lock()
 	entries := buf.String()
 	mu.Unlock()
@@ -192,5 +194,17 @@ func TestClockDoesNotReturnNormally(t *testing.T) {
 	e := ev.wait(t, 10*time.Second, func(e Event) bool { return e.FD != nil })
 	if e.FD.Time.Days != 0 || e.FD.Time.Ms != 0 {
 		t.Errorf("time %+v, want 0", e.FD.Time)
+	}
+}
+
+// waitEntries waits until the log holds n entries of a callback that did
+// not return normally: the handlers and the log records run on goroutines
+// of their own.
+func waitEntries(read func() string, n int) {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		callback.SettleLogs(time.Second)
+		if strings.Count(read(), `msg="callback did not return normally"`) >= n {
+			return
+		}
 	}
 }

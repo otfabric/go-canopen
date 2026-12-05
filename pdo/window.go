@@ -32,9 +32,3 @@ func (b *base) windowEnd() time.Time {
 	}
 	return b.opt.clock().Add(w)
 }
-
-// closed reports whether the window that ends at end has closed; a zero
-// end is no window, which never closes.
-func (b *base) windowClosed(end time.Time) bool {
-	return !end.IsZero() && !b.opt.clock().Before(end)
-}

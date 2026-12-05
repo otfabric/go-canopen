@@ -27,7 +27,8 @@ TEST_PKGS := $(shell go list ./... | grep -v '/examples')
 # test), the test helpers (internal/capture, internal/nettest,
 # internal/testbus), the end-to-end suite and the interop suite (build
 # tag interop). The internal packages the library itself runs on
-# (internal/callback, internal/goid, internal/lifecycle) count.
+# (internal/callback, internal/deliver, internal/goid, internal/lifecycle)
+# count.
 COVER_PKGS := $(shell go list ./... | grep -v '/examples' | grep -Ev '/internal/(cmd|golden|capture|nettest|testbus)' | grep -v '/e2e' | grep -v '/interop' | paste -sd, -)
 COVER_MIN := 90
 # Per-package floor (TEST-012), checked by coverage-pkg-check in the job that
@@ -165,7 +166,7 @@ interop: ## Run the interop suite against the canopen-interop images (Linux, Doc
 docs-check: ## Check that the documents agree with the code (docsync)
 	@go run github.com/otfabric/docsync@$(DOCSYNC_VERSION) check .
 
-check: generate-check fmt-check lint lint-ci vet vuln test coverage-check coverage-pkg-check examples cross docs-check ## Everything CI checks except the vcan and interop jobs
+check: generate-check coverpkg-check fmt-check lint lint-ci vet vuln test coverage-check coverage-pkg-check examples cross docs-check ## Everything CI checks except the vcan and interop jobs
 
 clean: ## Remove binaries and coverage files
 	@rm -rf $(BIN_DIR) coverage.out coverage.html

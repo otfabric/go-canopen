@@ -248,7 +248,7 @@ func retryable(err error) bool {
 
 func (c *Client) attempt(ctx context.Context, index uint16, sub uint8, fn func(*xfer) error) error {
 	if c.link == nil {
-		s, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{c.s2c.Filter()}}))
+		s, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{c.s2c.Filter()}}), canbus.WithOverflow(canbus.DropNewest))
 		if err != nil {
 			return fmt.Errorf("sdo: subscribe: %w", err)
 		}

@@ -96,23 +96,23 @@ func (n *Node) lssReset(canopen.NodeID) {
 // storeLSS saves the pending LSS settings in the store.
 func (n *Node) storeLSS(set lss.Settings) error {
 	s := n.cfg.store
-	n.storeMu.Lock()
-	defer n.storeMu.Unlock()
-	saved, err := s.Load()
-	if err != nil {
-		return err
-	}
-	out := make([]cdcf.Entry, 0, len(saved)+2)
-	for _, e := range saved {
-		if e.Index != lssStoreIndex {
-			out = append(out, e)
+	if err := n.storeTx("LSS store", 0, n.cfg.storeTO, func() error {
+		saved, err := s.Load()
+		if err != nil {
+			return err
 		}
-	}
-	out = append(out, cdcf.Entry{Index: lssStoreIndex, SubIndex: lssStoreNodeID, Data: []byte{byte(set.NodeID)}})
-	if set.BitTimingSet {
-		out = append(out, cdcf.Entry{Index: lssStoreIndex, SubIndex: lssStoreTiming, Data: []byte{set.Selector, byte(set.BitTiming)}})
-	}
-	if err := s.Save(out); err != nil {
+		out := make([]cdcf.Entry, 0, len(saved)+2)
+		for _, e := range saved {
+			if e.Index != lssStoreIndex {
+				out = append(out, e)
+			}
+		}
+		out = append(out, cdcf.Entry{Index: lssStoreIndex, SubIndex: lssStoreNodeID, Data: []byte{byte(set.NodeID)}})
+		if set.BitTimingSet {
+			out = append(out, cdcf.Entry{Index: lssStoreIndex, SubIndex: lssStoreTiming, Data: []byte{set.Selector, byte(set.BitTiming)}})
+		}
+		return s.Save(out)
+	}); err != nil {
 		return err
 	}
 	n.log.Info("node LSS settings stored", "nodeId", int(set.NodeID))

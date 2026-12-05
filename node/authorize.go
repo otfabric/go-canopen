@@ -33,9 +33,10 @@ func WithNMTAuthorizer(a nmt.Authorizer) Option {
 }
 
 // WithNMTCommandHandler calls h with the decision about every NMT
-// command addressed to the node (nmt.WithCommandHandler), before the
-// command is executed and, for a refused reset, after the SDO server was
-// replaced (the requests received from then on are answered).
+// command addressed to the node (nmt.WithCommandHandler); for a refused
+// reset, after the SDO server was replaced (the requests received from
+// then on are answered). It runs as [WithStateHandler] describes: the
+// command may have been executed by the time it runs.
 func WithNMTCommandHandler(h func(nmt.CommandEvent)) Option {
 	return func(c *config) { c.onCommand = h }
 }
@@ -48,7 +49,7 @@ func (n *Node) nmtOptions() []nmt.Option {
 		opts = append(opts, nmt.WithAuthorizer(n.cfg.nmtAuth))
 	}
 	if n.cfg.nmtAuth != nil || n.cfg.onCommand != nil {
-		opts = append(opts, nmt.WithCommandHandler(n.onCommand))
+		opts = append(opts, nmt.WithCommandHandler(callback.Lib(n.onCommand)))
 	}
 	return opts
 }
@@ -68,8 +69,8 @@ func (n *Node) onCommand(ev nmt.CommandEvent) {
 	case reset && !n.cfg.fd:
 		n.renewServer()
 	}
-	if h := n.cfg.onCommand; h != nil {
-		callback.Do(n.log, "command handler", func() { h(ev) })
+	if q := n.q.cmd; q != nil {
+		q.Push(ev)
 	}
 }
 

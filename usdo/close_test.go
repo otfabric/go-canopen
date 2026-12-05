@@ -16,6 +16,7 @@ import (
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -66,10 +67,10 @@ func TestClientClosed(t *testing.T) {
 	})
 }
 
-// TestServerEveryCloseWaits: while the server's goroutine is inside a
-// dictionary hook, no Close returns; all return when the hook has
-// returned.
-func TestServerEveryCloseWaits(t *testing.T) {
+// TestServerCloseAbandonsHook: Close does not wait for a dictionary hook
+// a transfer is running: every Close returns, the hook is counted as
+// abandoned, and the value it was writing is not stored when it returns.
+func TestServerCloseAbandonsHook(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := fdPorts(t, 2)
 		s, d := startServer(t, p[0], 5)
@@ -94,21 +95,25 @@ func TestServerEveryCloseWaits(t *testing.T) {
 				returned <- struct{}{}
 			}()
 		}
-		synctest.Wait()
-		if n := len(returned); n != 0 {
-			t.Fatalf("%d of %d Close calls returned while the hook was running", n, callers)
-		}
-		release()
 		for range callers {
 			<-returned
+		}
+		if n := s.Stats().Abandoned; n != 1 {
+			t.Errorf("%d accesses abandoned, want 1", n)
+		}
+		release()
+		synctest.Wait()
+		if v, _ := d.GetUint(idxU8, 0); v == 1 {
+			t.Error("the abandoned hook's write was stored")
 		}
 		_ = c.Close()
 		<-download
 	})
 }
 
-// TestServerHookClosesServer: a dictionary hook may call Close, which
-// returns to it; a Close on another goroutine waits for the hook.
+// TestServerHookClosesServer: a dictionary hook may call the server's
+// methods and Close, which returns to the hook; a Close on another
+// goroutine returns too, abandoning the hook.
 func TestServerHookClosesServer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := fdPorts(t, 2)
@@ -126,24 +131,14 @@ func TestServerHookClosesServer(t *testing.T) {
 		})
 		download := make(chan error, 1)
 		go func() { download <- c.Download(context.Background(), 5, idxU8, 0, []byte{1}) }()
-		select {
-		case <-closed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Close called from the hook did not return")
-		}
+		<-closed
 		other := make(chan struct{})
 		go func() {
 			_ = s.Close()
 			close(other)
 		}()
-		synctest.Wait()
-		select {
-		case <-other:
-			t.Fatal("Close on another goroutine returned while the hook was running")
-		default:
-		}
-		close(held)
 		<-other
+		close(held)
 		_ = c.Close()
 		<-download
 	})
@@ -167,31 +162,32 @@ func (w *lockedBuffer) String() string {
 	return w.b.String()
 }
 
-// TestServerHookDoesNotReturnNormally: hooks and watchers that do not
-// return normally are stopped where the server called them: the transfer
-// is aborted, the failure logged with its stack, and the server serves
-// the next request.
+// TestServerHookDoesNotReturnNormally: hooks that do not return normally
+// are stopped where the server called them: the transfer is aborted, the
+// failure logged with its stack, and the server serves the next request.
+// A watcher's failure is the dictionary's (it runs after the write).
 func TestServerHookDoesNotReturnNormally(t *testing.T) {
 	var log lockedBuffer
 	p := fdPorts(t, 2)
 	_, d := startServer(t, p[0], 5, WithLogger(slog.New(slog.NewTextHandler(&log, nil))))
 	c := startClient(t, p[1], 1, WithTimeout(10*time.Second))
 	ctx := tctx(t)
-	fail := true
+	var fail atomic.Bool
+	fail.Store(true)
 	d.OnRead(idxU32, 0, func(_ *od.Variable, stored []byte) ([]byte, error) {
-		if fail {
+		if fail.Load() {
 			panic("read hook of the application")
 		}
 		return stored, nil
 	})
 	d.OnWrite(idxU8, 0, func(*od.Variable, []byte) error {
-		if fail {
+		if fail.Load() {
 			panic("write hook of the application")
 		}
 		return nil
 	})
 	d.Watch(func(v *od.Variable, _ []byte) {
-		if fail && v.Index == idxDomain {
+		if fail.Load() && v.Index == idxDomain {
 			panic("watcher of the application")
 		}
 	})
@@ -205,17 +201,25 @@ func TestServerHookDoesNotReturnNormally(t *testing.T) {
 	_, err := c.Upload(ctx, 5, idxU32, 0)
 	aborted("upload through a read hook", err)
 	aborted("expedited download through a write hook", c.Download(ctx, 5, idxU8, 0, []byte{1}))
-	aborted("segmented download with a watcher", c.Download(ctx, 5, idxDomain, 0, pattern(300, 1)))
+	// The application's watchers run on the dictionary's own goroutine,
+	// after the write: their failure is counted there.
+	if err := c.Download(ctx, 5, idxDomain, 0, pattern(300, 1)); err != nil {
+		t.Errorf("segmented download with a failing watcher: %v", err)
+	}
+	if err := d.SyncWatchers(ctx); err != nil || d.WatcherStats().Failed != 1 {
+		t.Errorf("watcher failures %+v (%v), want 1", d.WatcherStats(), err)
+	}
+	callback.SettleLogs(5 * time.Second)
 	entries := log.String()
-	for _, want := range []string{"read hook of the application", "write hook of the application", "watcher of the application"} {
+	for _, want := range []string{"read hook of the application", "write hook of the application"} {
 		if !strings.Contains(entries, want) {
 			t.Errorf("no log entry for the %s", want)
 		}
 	}
-	if n := strings.Count(entries, `msg="callback did not return normally"`); n != 3 || !strings.Contains(entries, "stack=") {
-		t.Errorf("%d entries \"callback did not return normally\", want 3 with the stack:\n%s", n, entries)
+	if n := strings.Count(entries, `msg="callback did not return normally"`); n != 2 || !strings.Contains(entries, "stack=") {
+		t.Errorf("%d entries \"callback did not return normally\", want 2 with the stack:\n%s", n, entries)
 	}
-	fail = false
+	fail.Store(false)
 	if _, err := c.Upload(ctx, 5, idxU32, 0); err != nil {
 		t.Errorf("upload after the failures: %v", err)
 	}

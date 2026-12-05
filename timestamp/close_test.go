@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 )
 
@@ -118,6 +119,7 @@ func TestConsumerHandler(t *testing.T) {
 		t.Fatal("the second message was not delivered, or Close called from the handler did not return")
 	}
 	_ = c.Close()
+	waitEntries(log.String, 1)
 	entries := log.String()
 	if n := strings.Count(entries, `msg="callback did not return normally"`); n != 1 || !strings.Contains(entries, "time handler of the application") || !strings.Contains(entries, "stack=") {
 		t.Errorf("log: %s", entries)
@@ -150,6 +152,48 @@ func TestClockDoesNotReturnNormally(t *testing.T) {
 			t.Errorf("%+v, want 2 of 3 periods sent", st)
 		}
 		if entries := log.String(); !strings.Contains(entries, "clock of the application") || !strings.Contains(entries, `callback=clock`) {
+			t.Errorf("log: %s", entries)
+		}
+	})
+}
+
+// waitEntries waits until the log holds n entries of a callback that did
+// not return normally: the handlers and the log records run on goroutines
+// of their own.
+func waitEntries(read func() string, n int) {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		callback.SettleLogs(time.Second)
+		if strings.Count(read(), `msg="callback did not return normally"`) >= n {
+			return
+		}
+	}
+}
+
+// TestClockDoesNotAnswer: a period whose clock does not return within
+// DefaultClockTimeout sends nothing and is counted; Close is not held by
+// the clock.
+func TestClockDoesNotAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var log logBuffer
+		a, _ := testbus.Pair(t)
+		release := make(chan struct{})
+		p, err := NewProducer(a, WithLogger(slog.New(slog.NewTextHandler(&log, nil))), WithPeriod(100*time.Millisecond),
+			WithClock(func() time.Time { <-release; return time.Now() }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(150 * time.Millisecond)
+		_ = p.Close()
+		close(release)
+		synctest.Wait()
+		if st := p.Stats(); st.Sent != 0 || st.ClockFailures == 0 {
+			t.Errorf("%+v, want nothing sent and the clock counted", st)
+		}
+		callback.SettleLogs(time.Second)
+		if entries := log.String(); !strings.Contains(entries, "clock did not answer in time") {
 			t.Errorf("log: %s", entries)
 		}
 	})

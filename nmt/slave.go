@@ -58,6 +58,10 @@ type StateChange struct {
 	// change (Start, SetState) and for the end of a reset (boot-up).
 	Command canopen.NMTCommand
 	Time    time.Time
+	// LostBefore is the number of changes the state handler did not get
+	// before this one: dropped from a full queue ([WithEventQueue]).
+	// [Slave.State] has the state that holds.
+	LostBefore uint64
 }
 
 // SlaveStats counts what a [Slave] did.
@@ -68,6 +72,20 @@ type SlaveStats struct {
 	Invalid  uint64 `json:"invalid"`  // malformed NMT frames
 	BootUps  uint64 `json:"bootUps"`  // boot-up messages sent
 	Resets   uint64 `json:"resets"`   // resets done
+	// HandlerTimeouts counts the calls of the Authorizer and of the
+	// transition, reset and boot-up handlers the slave stopped waiting
+	// for ([WithHandlerTimeout], or Close) and left running.
+	HandlerTimeouts uint64 `json:"handlerTimeouts"`
+	// HandlersSkipped counts the calls of those not made because an
+	// earlier call of the same one was still running.
+	HandlersSkipped uint64 `json:"handlersSkipped"`
+	// EventsDropped counts the events the state and command handlers
+	// did not get: dropped from a full queue, or still queued when Close
+	// gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts state and command handler calls still
+	// running when Close returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // Slave is the NMT slave state machine of a node (CiA 301 7.3.2.2):
@@ -96,6 +114,16 @@ type Slave struct {
 	// trMu serialises the state transitions: the transition handler,
 	// then the new state.
 	trMu sync.Mutex
+	// trOwner is the identifier of the goroutine making a transition (0:
+	// none): a state change asked for by the transition handler, which
+	// acts for it, is refused at once.
+	trOwner atomic.Uint64
+
+	// The handlers that must return before the slave goes on run in a
+	// slot each, with a bounded wait.
+	authSlot, transSlot, resetSlot, bootSlot callback.Slot
+	notesState                               *notifier[StateChange]
+	notesCmd                                 *notifier[CommandEvent]
 
 	mu      sync.Mutex
 	node    canopen.NodeID
@@ -130,6 +158,15 @@ func NewSlave(bus canopen.Bus, node canopen.NodeID, opts ...Option) (*Slave, err
 	}
 	s := &Slave{bus: bus, cfg: newConfig(opts), node: node, state: canopen.StateInitialising, resetSem: make(chan struct{}, 1)}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.notesState = newNotifier(&s.cfg, "state handler", s.cfg.onState, func(sc StateChange, lost uint64) StateChange {
+		sc.LostBefore = lost
+		return sc
+	})
+	s.notesCmd = newNotifier(&s.cfg, "command handler", s.cfg.onCommand, func(ev CommandEvent, lost uint64) CommandEvent {
+		ev.LostBefore = lost
+		return ev
+	})
+	callback.Library(s.State) // the state source of the node's own services runs inline
 	return s, nil
 }
 
@@ -150,7 +187,7 @@ func nmtFilter() canbus.SubscribeOption {
 // boots it.
 func (s *Slave) Start() error {
 	return s.lc.Start(func(ctx context.Context) (func(context.Context), error) {
-		sub, err := s.bus.Subscribe(nmtFilter())
+		sub, err := s.bus.Subscribe(nmtFilter(), canbus.WithOverflow(canbus.DropOldest))
 		if err != nil {
 			return nil, fmt.Errorf("nmt: subscribe: %w", err)
 		}
@@ -185,11 +222,43 @@ func (s *Slave) Close() error {
 	s.cancel()
 	s.lc.Close()
 	if id := goid.ID(); id == 0 || s.resetting.Load() != id {
-		// A reset in progress on another goroutine: wait for it.
+		// A reset in progress on another goroutine: wait for it. It
+		// waits for no handler once the slave's context ended.
 		s.resetSem <- struct{}{}
 		<-s.resetSem
 	}
+	s.notesState.close()
+	s.notesCmd.close()
 	return nil
+}
+
+// callSync runs a handler that must return before the slave goes on: the
+// library's own inline, the application's in its slot with a bounded wait
+// (WithHandlerTimeout, and the slave's context). It reports whether the
+// handler returned normally.
+func (s *Slave) callSync(slot *callback.Slot, name string, lib bool, h func()) bool {
+	if lib {
+		h()
+		return true
+	}
+	fail, r := slot.Call(s.ctx, s.cfg.timeout(), name, callback.Func(h))
+	fail.Report(s.cfg.log)
+	switch r {
+	case callback.Returned:
+	case callback.Abandoned:
+		s.count(func(st *SlaveStats) { st.HandlerTimeouts++ })
+		s.cfg.log.Warn("nmt handler did not return in time, slave goes on", "handler", name, "timeout", s.cfg.timeout())
+	case callback.Refused:
+		s.count(func(st *SlaveStats) { st.HandlersSkipped++ })
+		s.cfg.log.Warn("nmt handler not called: an earlier call still runs", "handler", name)
+	}
+	return fail == nil && r == callback.Returned
+}
+
+func (s *Slave) count(f func(*SlaveStats)) {
+	s.mu.Lock()
+	f(&s.stats)
+	s.mu.Unlock()
 }
 
 // bootUp sends the boot-up message and enters Pre-operational.
@@ -200,7 +269,7 @@ func (s *Slave) bootUp(ctx context.Context) error {
 	defer cancel()
 	defer context.AfterFunc(s.ctx, cancel)() // Close ends the send
 	if h := s.cfg.onBootUp; h != nil {
-		callback.Do(s.cfg.log, "boot-up handler", h)
+		s.callSync(&s.bootSlot, "boot-up handler", callback.IsLibrary(h), h)
 	}
 	if s.ctx.Err() != nil {
 		return canopen.ErrClosed
@@ -271,7 +340,7 @@ func (s *Slave) decide(cmd canopen.NMTCommand, node canopen.NodeID, at time.Time
 	req := CommandRequest{ID: commandIDs.Add(1), Command: cmd, Node: node, Time: at}
 	var err error
 	if a != nil {
-		err = callback.Decide(s.ctx, s.cfg.log, "nmt authorizer", func(ctx context.Context) error { return a(ctx, req) })
+		err = s.decideBounded(a, req)
 	}
 	if err != nil {
 		s.mu.Lock()
@@ -280,10 +349,41 @@ func (s *Slave) decide(cmd canopen.NMTCommand, node canopen.NodeID, at time.Time
 		s.cfg.log.Info("nmt command refused", "command", cmd.String(), "node", int(node), "error", err)
 	}
 	if h != nil {
-		ev := CommandEvent{CommandRequest: req, Refused: err != nil, Err: err}
-		callback.Do(s.cfg.log, "command handler", func() { h(ev) })
+		s.notesCmd.emit(CommandEvent{CommandRequest: req, Refused: err != nil, Err: err})
 	}
 	return err == nil
+}
+
+// decideBounded asks the Authorizer with a bounded wait: past the handler
+// timeout (or at Close) the command is refused and the decision left
+// running; while it runs, the next commands are refused at once.
+func (s *Slave) decideBounded(a Authorizer, req CommandRequest) error {
+	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.timeout())
+	defer cancel()
+	err := canopen.ErrDecisionFailed
+	fail, r := s.authSlot.Call(ctx, 0, "nmt authorizer", callback.Func(func() {
+		// An allow after the context ended is late, also when the wait
+		// saw the decision return.
+		if err = a(ctx, req); err == nil && ctx.Err() != nil {
+			err = fmt.Errorf("%w: %w", canopen.ErrLateDecision, ctx.Err())
+		}
+	}))
+	switch {
+	case r == callback.Refused:
+		s.count(func(st *SlaveStats) { st.HandlersSkipped++ })
+		return fmt.Errorf("%w: an earlier decision still runs", canopen.ErrBusy)
+	case r == callback.Abandoned:
+		s.count(func(st *SlaveStats) { st.HandlerTimeouts++ })
+		cause := ctx.Err()
+		if s.ctx.Err() != nil {
+			cause = canopen.ErrClosed
+		}
+		return fmt.Errorf("%w: no decision within %v: %w", canopen.ErrLateDecision, s.cfg.timeout(), cause)
+	case fail != nil:
+		fail.Report(s.cfg.log)
+		return fmt.Errorf("%w: %v", canopen.ErrDecisionFailed, fail)
+	}
+	return err
 }
 
 // setState changes the state: the transition handler first, which
@@ -302,25 +402,37 @@ func (s *Slave) setState(to canopen.NMTState, cmd canopen.NMTCommand) {
 	}
 	sc := StateChange{Node: node, From: from, To: to, Command: cmd, Time: time.Now()}
 	if h := s.cfg.onTransit; h != nil {
-		callback.Do(s.cfg.log, "transition handler", func() { h(sc) })
+		s.trOwner.Store(goid.ID())
+		s.callSync(&s.transSlot, "transition handler", callback.IsLibrary(h), func() { h(sc) })
+		s.trOwner.Store(0)
 	}
 	s.mu.Lock()
 	s.state = to
 	s.mu.Unlock()
 	s.trMu.Unlock()
 	s.cfg.log.Info("nmt state", "node", int(node), "from", from.String(), "to", to.String())
-	if h := s.cfg.onState; h != nil {
-		callback.Do(s.cfg.log, "state handler", func() { h(sc) })
-	}
+	s.notesState.emit(sc)
+}
+
+// inTransition reports whether the caller is the transition handler (or
+// acts for the goroutine making a transition).
+func (s *Slave) inTransition() bool {
+	id := goid.ID()
+	return id != 0 && s.trOwner.Load() == id
 }
 
 // reset runs an NMT reset: Initialising, dictionary restore, reset
 // handler, boot-up, Pre-operational.
 func (s *Slave) reset(ctx context.Context, kind ResetKind, cmd canopen.NMTCommand) error {
+	if s.inTransition() {
+		return fmt.Errorf("%w: reset from the transition handler", canopen.ErrBusy)
+	}
 	select {
 	case s.resetSem <- struct{}{}:
 	case <-s.ctx.Done():
 		return canopen.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	defer func() { <-s.resetSem }()
 	if s.ctx.Err() != nil {
@@ -344,7 +456,7 @@ func (s *Slave) reset(ctx context.Context, kind ResetKind, cmd canopen.NMTComman
 		s.restore(d, CommunicationAreaFirst, CommunicationAreaLast)
 	}
 	if h := s.cfg.onReset; h != nil {
-		callback.Do(s.cfg.log, "reset handler", func() { h(kind) })
+		s.callSync(&s.resetSlot, "reset handler", callback.IsLibrary(h), func() { h(kind) })
 	}
 	if s.ctx.Err() != nil {
 		// Closed meanwhile: no boot-up message.
@@ -361,14 +473,11 @@ func (s *Slave) reset(ctx context.Context, kind ResetKind, cmd canopen.NMTComman
 	return err
 }
 
-// restore sets the objects of an area back to their defaults. That
-// notifies the dictionary's watchers, which are the application's code:
-// one that does not return normally ends that pass after its value was
-// restored, so the restore is taken up again until it is complete (each
-// pass restores at least one more value).
+// restore sets the objects of an area back to their defaults. The
+// dictionary calls only the library's watchers on this goroutine; the
+// application's run on the dictionary's own goroutine.
 func (s *Slave) restore(d *od.Dictionary, first, last uint16) {
-	for !callback.Do(s.cfg.log, "dictionary watcher", func() { d.Reset(first, last) }) {
-	}
+	d.Reset(first, last)
 }
 
 // Reset does an NMT reset locally, as the command from the bus would:
@@ -406,6 +515,9 @@ func (s *Slave) SetState(st canopen.NMTState) error {
 	if s.ctx.Err() != nil {
 		return canopen.ErrClosed
 	}
+	if s.inTransition() {
+		return fmt.Errorf("%w: state change from the transition handler", canopen.ErrBusy)
+	}
 	s.setState(st, 0)
 	return nil
 }
@@ -435,6 +547,10 @@ func (s *Slave) SetNodeID(node canopen.NodeID) error {
 // Stats returns the counters.
 func (s *Slave) Stats() SlaveStats {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.stats
+	st := s.stats
+	s.mu.Unlock()
+	a, b := s.notesState.stats(), s.notesCmd.stats()
+	st.EventsDropped = a.Dropped + a.Discarded + b.Dropped + b.Discarded
+	st.HandlerAbandoned = a.Abandoned + b.Abandoned
+	return st
 }

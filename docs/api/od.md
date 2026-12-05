@@ -151,7 +151,11 @@ Config selects the communication objects [Standard](#func-standard) creates.
 
 ```go
 type Dictionary struct {
-	// contains filtered or unexported fields
+
+	// the watchers callback.Library marked
+
+	// the application's watchers, on a goroutine of their own
+
 }
 ```
 
@@ -317,6 +321,14 @@ func (d *Dictionary) SetValue(index uint16, sub uint8, x any) error
 
 SetValue encodes a Go value with the sub-object's data type ([canopen.Encode](https://pkg.go.dev/github.com/otfabric/go-canopen#Encode)) and stores it locally.
 
+#### func (Dictionary) SyncWatchers
+
+```go
+func (d *Dictionary) SyncWatchers(ctx context.Context) error
+```
+
+SyncWatchers waits until the application's watchers were called for every value change made before it was called (or that change was coalesced into a later one they were called for). It returns ctx's error when ctx ends first. Called from a watcher it would wait for itself: do not.
+
 #### func (Dictionary) Variable
 
 ```go
@@ -332,6 +344,14 @@ func (d *Dictionary) Watch(w Watcher) (cancel func())
 ```
 
 Watch registers a watcher for every value change; the returned function removes it.
+
+#### func (Dictionary) WatcherStats
+
+```go
+func (d *Dictionary) WatcherStats() WatcherStats
+```
+
+WatcherStats returns the counters of the delivery to the application's watchers.
 
 #### func (Dictionary) Write
 
@@ -436,7 +456,7 @@ ReadHook is called on a remote read of a sub-object with its stored value; it re
 
 stored is the hook's own copy of the stored value, or the value the previous hook returned. The slice the hook returns is passed on without a copy, to the next hook and then to the caller of [Dictionary.Read](#func-dictionary-read). The SDO and USDO servers keep it for the whole of a segmented or block upload: the hook must not modify it afterwards, nor return a buffer that other code modifies.
 
-Hooks and watchers run on the goroutine that accesses the dictionary: the application's own for its calls; for a remote access a service makes (the SDO or USDO server, an RPDO, an MPDO consumer, the caller of a TPDO's OnSync or Transmit, the NMT slave for the restore of a reset) a goroutine of their own, on which the access runs while the service's goroutine waits for it. The dictionary holds no lock while they run: they may call the dictionary, and the service, whose other work waits until they return, so they must not block for long. A PDO's access of its mapped objects is a reservation: a call that would access the same PDO's objects again while it is held (TPDO.Transmit of its own PDO from a read hook) fails at once with [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy) instead of waiting. A hook may close the service that runs it, or its node (see the Close of that service). A hook or watcher that panics or calls runtime.Goexit ends the application's own call as it would end any call; when a service made the access, the service logs it with its stack ("callback did not return normally"), treats the access as refused with [canopen.AbortGeneral](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortGeneral), and goes on (a PDO: the object and the objects mapped after it).
+Hooks run on the goroutine that accesses the dictionary: the application's own for its calls; for a remote access a service makes (the SDO or USDO server, an RPDO, an MPDO consumer, the caller of a TPDO's OnSync or Transmit, the NMT slave for the restore of a reset) a goroutine of their own, on which the access runs while the service waits for it. Services keep that wait off the goroutines that receive frames and supervise: an RPDO writes on a goroutine of its own, so its deadline monitoring goes on; the USDO server runs each access on its own goroutine, bounded by its session limit, so other transfers go on. The dictionary holds no lock while they run: they may call the dictionary, and the service. When the service is closed while a hook runs, the access is abandoned: the hook goes on on its goroutine, and the dictionary refuses the writes it makes from then on ([canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed)). A PDO's access of its mapped objects is a reservation: a call that would access the same PDO's objects again while it is held (TPDO.Transmit of its own PDO from a read hook) fails at once with [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy) instead of waiting. A hook may close the service that runs it, or its node (see the Close of that service). A hook or watcher that panics or calls runtime.Goexit ends the application's own call as it would end any call; when a service made the access, the service logs it with its stack ("callback did not return normally"), treats the access as refused with [canopen.AbortGeneral](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortGeneral), and goes on (a PDO: the object and the objects mapped after it).
 
 ### type Variable
 
@@ -490,7 +510,25 @@ Key returns "IIII:SS", the index and sub-index in hexadecimal.
 type Watcher func(v *Variable, data []byte)
 ```
 
-Watcher is called after a value changed, by a remote or a local write. data is the watcher's own copy of the new value. The goroutine it runs on, what it may call and what happens when it does not return normally are as for a [ReadHook](#type-readhook); the value is stored by then, and a watcher that does not return normally keeps the watchers registered after it from seeing that change.
+Watcher is called after a value changed, by a remote or a local write. data is the watcher's own copy of the new value. Watchers run on a goroutine of the dictionary's own, never on the goroutine that wrote, in the order the sub-objects first changed: a sub-object that changes again before its watchers were called is delivered once, with its latest value (counted in [WatcherStats](#type-watcherstats).Coalesced), so what waits is bounded by the dictionary's size. [Dictionary.SyncWatchers](#func-dictionary-syncwatchers) waits for the changes made before it. A watcher may call the dictionary. One that panics or calls runtime.Goexit is counted ([WatcherStats](#type-watcherstats).Failed); the watchers registered after it do not see that change, and the next changes are delivered.
+
+### type WatcherStats
+
+```go
+type WatcherStats struct {
+	// Delivered counts the value changes the watchers were called for.
+	Delivered uint64 `json:"delivered"`
+	// Coalesced counts the value changes not delivered because the same
+	// sub-object changed again before its watchers were called: they see
+	// the latest value.
+	Coalesced uint64 `json:"coalesced"`
+	// Failed counts the watcher calls that panicked or called
+	// runtime.Goexit.
+	Failed uint64 `json:"failed"`
+}
+```
+
+WatcherStats are the counters of the delivery of value changes to the application's watchers.
 
 ### type WriteHook
 

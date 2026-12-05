@@ -67,7 +67,8 @@ func WithLogger(l *slog.Logger) Option {
 // of the master's own: the handler may call the master (SDO transfers, NMT
 // commands). It may call [Master.Close], which then does not wait for the
 // goroutine the handler runs on: the events still queued are delivered
-// after the handler returns. A handler that does not return normally is
+// after the handler returns. Close on another goroutine waits for the
+// handler at most one second (see there). A handler that does not return normally is
 // logged with its stack, and the next event is delivered. A slow handler
 // delays later events, never the services. Events driven by bus frames (EventBootUp,
 // EventStateChange, EventEMCY) wait in a bounded queue ([WithEventQueue]):
@@ -401,7 +402,9 @@ func (m *Master) Start() error {
 
 // Close stops the services, the boot procedures in progress, the remote
 // PDO listeners and the SDO clients, and waits for them. Queued events are
-// delivered before it returns. Operations in progress end with
+// delivered before it returns, within one second: then the events still
+// queued are discarded (Stats.EventsDropped) and a handler still running
+// is abandoned (Stats.HandlerAbandoned). Operations in progress end with
 // [canopen.ErrClosed], and operations started afterwards fail with it.
 // Close is safe to call more than once and from several goroutines: every
 // call returns only when the master has stopped. Called from the event
@@ -645,6 +648,9 @@ type Stats struct {
 	// events replaced by a later one of the same node and kind
 	// ([WithEventHandler]).
 	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts event handlers still running when Close
+	// returned ([Master.Close]).
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // Stats returns a snapshot of the counters.
@@ -652,7 +658,7 @@ func (m *Master) Stats() Stats {
 	s := Stats{
 		NMT: m.nmt.Stats(), Heartbeat: m.hb.Stats(), EMCY: m.em.Stats(),
 		SYNC: m.syncP.Stats(), TIME: m.timeP.Stats(), SDO: map[canopen.NodeID]sdo.ClientStats{},
-		LSS: m.lssM.Stats(), EventsDropped: m.disp.droppedEvents(),
+		LSS: m.lssM.Stats(), EventsDropped: m.disp.droppedEvents(), HandlerAbandoned: m.disp.abandonedHandlers(),
 	}
 	if m.usdoC != nil {
 		s.USDO = m.usdoC.Stats()

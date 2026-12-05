@@ -32,11 +32,13 @@ func TestRPDOWriteHookGoexit(t *testing.T) {
 	rp := newRPDO(t, a, d, 1, WithLogger(log.logger()))
 	rp.SetEnabled(true)
 	cx := ctx(t)
-	for _, data := range [][]byte{{1, 2, 0}, {3, 4, 0}} {
+	for i, data := range [][]byte{{1, 2, 0}, {3, 4, 0}} {
 		f, _ := canbus.NewStandard(0x205, data)
 		if err := b.Send(cx, &f); err != nil {
 			t.Fatal(err)
 		}
+		// The next PDO would replace one not yet written.
+		eventually(t, "PDO applied", func() bool { return rp.Stats().Applied == uint64(i+1) })
 	}
 	eventually(t, "two PDOs applied", func() bool { return rp.Stats().Applied == 2 })
 	if st := rp.Stats(); st.WriteErrors != 2 {

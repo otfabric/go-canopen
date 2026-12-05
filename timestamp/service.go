@@ -13,6 +13,7 @@ import (
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -33,7 +34,23 @@ type config struct {
 	period  time.Duration
 	clock   func() time.Time
 	handler func(Event)
+	queue   int
 }
+
+// DefaultEventQueue is how many TIME messages wait at most for the
+// handler of a [Consumer] ([WithEventQueue]).
+const DefaultEventQueue = 16
+
+// DefaultClockTimeout is how long a [Producer] waits at most for the
+// clock of [WithClock].
+const DefaultClockTimeout = 10 * time.Millisecond
+
+// WithEventQueue sets how many messages wait at most for the handler of
+// a [Consumer] (default [DefaultEventQueue]; a value below 1 is 1). A
+// message that finds the queue full replaces the oldest waiting one,
+// which is counted (ConsumerStats.EventsDropped) and announced with the
+// next one (Event.LostBefore).
+func WithEventQueue(n int) Option { return func(c *config) { c.queue = max(n, 1) } }
 
 func newConfig(opts []Option) config {
 	c := config{log: discard, cob: canopen.COBID(canopen.FuncTIME), clock: time.Now}
@@ -72,15 +89,21 @@ func WithCOBID(cob canopen.COBID) Option { return func(c *config) { c.cob, c.cob
 func WithPeriod(d time.Duration) Option { return func(c *config) { c.period = d } }
 
 // WithClock sets the time source of a [Producer]'s periodic messages
-// (default time.Now). It is called on the producer's goroutine; when it
-// does not return normally, that message is not sent.
+// (default time.Now). It is called on a goroutine of its own and waited
+// for at most [DefaultClockTimeout]; when it does not return normally or
+// in time, or while a call that took too long still runs, that message is
+// not sent, and it is counted (ProducerStats.ClockFailures).
 func WithClock(clock func() time.Time) Option { return func(c *config) { c.clock = clock } }
 
-// WithHandler calls h for every TIME message a [Consumer] receives, on its
-// goroutine, one call at a time; h must not block for long. It may call
-// the consumer's methods, and [Consumer.Close], which then does not wait
-// for that goroutine. A handler that does not return normally is logged
-// with its stack, and the next message is delivered.
+// WithHandler calls h for every TIME message a [Consumer] receives, in
+// order, one call at a time, on a goroutine of the consumer's own, never
+// on the goroutine receiving the messages (the messages wait in a bounded
+// queue, [WithEventQueue]). It may call the consumer's methods, and
+// [Consumer.Close], which then returns at once. Close waits at most one
+// second for the queued messages; past it a handler still running is
+// left running and counted (ConsumerStats.HandlerAbandoned). A handler
+// that does not return normally is logged with its stack, and the next
+// message is delivered.
 func WithHandler(h func(Event)) Option { return func(c *config) { c.handler = h } }
 
 // installHook refuses CAN-ID changes of 0x1012 while it is in use; the
@@ -148,6 +171,9 @@ func ParseFrame(f *canbus.Frame) (TimeOfDay, error) {
 type ProducerStats struct {
 	Sent   uint64 `json:"sent"`
 	Errors uint64 `json:"errors"` // send failures
+	// ClockFailures counts periodic messages not sent because the clock
+	// of [WithClock] did not return normally or in time.
+	ClockFailures uint64 `json:"clockFailures"`
 }
 
 // Producer sends TIME messages: on request ([Producer.Send]) or, once
@@ -161,6 +187,7 @@ type Producer struct {
 	cob   canopen.COBID
 	stats ProducerStats
 	hooks unhook
+	clock callback.Slot
 }
 
 // NewProducer returns a TIME producer. Options: [WithLogger],
@@ -251,8 +278,8 @@ func (p *Producer) Start() error {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					var now time.Time
-					if !callback.Do(p.cfg.log, "clock", func() { now = p.cfg.clock() }) {
+					now, ok := p.now(ctx)
+					if !ok {
 						continue
 					}
 					err := p.Send(ctx, now)
@@ -263,6 +290,23 @@ func (p *Producer) Start() error {
 			}
 		}, nil
 	})
+}
+
+// now reads the clock of WithClock, bounded (DefaultClockTimeout).
+func (p *Producer) now(ctx context.Context) (time.Time, bool) {
+	var now time.Time
+	fail, r := p.clock.Call(ctx, DefaultClockTimeout, "clock", callback.Func(func() { now = p.cfg.clock() }))
+	if r == callback.Returned && fail == nil {
+		return now, true
+	}
+	fail.Report(p.cfg.log)
+	if r != callback.Returned {
+		p.cfg.log.Warn("time producer: clock did not answer in time, message not sent")
+	}
+	p.mu.Lock()
+	p.stats.ClockFailures++
+	p.mu.Unlock()
+	return time.Time{}, false
 }
 
 // Close stops the periodic messages and waits for the goroutine. It
@@ -289,6 +333,9 @@ type Event struct {
 	// Received is the frame's receive timestamp, or the time it was
 	// processed: Time - Received estimates the local clock's offset.
 	Received time.Time
+	// LostBefore counts the messages received before this one that the
+	// handler did not get (its queue was full; [WithEventQueue]).
+	LostBefore uint64 `json:"lostBefore,omitempty"`
 }
 
 // ConsumerStats counts what a [Consumer] did.
@@ -296,6 +343,12 @@ type ConsumerStats struct {
 	Received uint64 `json:"received"`
 	Ignored  uint64 `json:"ignored"` // messages while the consume bit is clear
 	Invalid  uint64 `json:"invalid"` // malformed frames
+	// EventsDropped counts messages the handler did not get: dropped from
+	// its full queue, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers still running when Close stopped
+	// waiting for them.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // Consumer receives TIME messages and reports them to a handler.
@@ -310,12 +363,23 @@ type Consumer struct {
 	last  Event
 	stats ConsumerStats
 	hooks unhook
+	q     *deliver.Queue[Event] // the application's handler; nil: none or the library's
 }
 
 // NewConsumer returns a TIME consumer. Options: [WithLogger],
 // [WithHandler], [WithDictionary], [WithCOBID].
 func NewConsumer(bus canopen.Bus, opts ...Option) (*Consumer, error) {
 	c := &Consumer{bus: bus, cfg: newConfig(opts), wake: make(chan struct{}, 1)}
+	if h := c.cfg.handler; h != nil && !callback.IsLibrary(h) {
+		size := c.cfg.queue
+		if size <= 0 {
+			size = DefaultEventQueue
+		}
+		c.q = deliver.New("time handler", size, c.cfg.log, func(e Event, lost uint64) {
+			e.LostBefore = lost
+			h(e)
+		})
+	}
 	c.cob = c.cfg.cob | canopen.COBConsume
 	if d := c.cfg.dict; d != nil {
 		x, err := d.GetUint(od.IndexCOBIDTime, 0)
@@ -339,7 +403,7 @@ func (c *Consumer) subscribe() (*canbus.Subscription, canopen.COBID, error) {
 	c.mu.Unlock()
 	flt := cob.Filter()
 	flt.Remote = canbus.RemoteDataOnly
-	sub, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}))
+	sub, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}), canbus.WithOverflow(canbus.DropOldest))
 	if err != nil {
 		return nil, 0, fmt.Errorf("timestamp: subscribe: %w", err)
 	}
@@ -403,8 +467,11 @@ func (c *Consumer) run(ctx context.Context, sub *canbus.Subscription, cob canope
 			sub, cob = nsub, ncob
 		case f := <-sub.Frames():
 			if e, ok := c.receive(&f); ok {
-				if h := c.cfg.handler; h != nil {
-					callback.Do(c.cfg.log, "time handler", func() { h(e) })
+				switch {
+				case c.q != nil:
+					c.q.Push(e)
+				case c.cfg.handler != nil: // the library's (a node's): it queues
+					c.cfg.handler(e)
 				}
 			}
 		}
@@ -445,20 +512,28 @@ func (c *Consumer) Last() (e Event, ok bool) {
 }
 
 // Close stops the consumer and waits for it. It removes the write hook
-// the consumer installed on the dictionary. It is safe to call more than
-// once and from several goroutines; called from the handler it does not
-// wait for the goroutine the handler runs on.
+// the consumer installed on the dictionary, and waits at most one second
+// for the messages queued for the handler. It is safe to call more than
+// once and from several goroutines, and from the handler.
 func (c *Consumer) Close() error {
 	c.lc.Close()
 	c.hooks.remove()
+	if c.q != nil {
+		c.q.Close(0)
+	}
 	return nil
 }
 
 // Stats returns the counters.
 func (c *Consumer) Stats() ConsumerStats {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stats
+	s := c.stats
+	c.mu.Unlock()
+	if c.q != nil {
+		qs := c.q.Stats()
+		s.EventsDropped, s.HandlerAbandoned = qs.Dropped+qs.Discarded, qs.Abandoned
+	}
+	return s
 }
 
 // cobID returns the COB-ID stored in the UNSIGNED32 0x1012; the dictionary

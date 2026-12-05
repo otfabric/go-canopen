@@ -13,7 +13,9 @@ import (
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/goid"
+	"github.com/otfabric/go-canopen/internal/odcode"
 	"github.com/otfabric/go-canopen/od"
 	"github.com/otfabric/go-canopen/pdo"
 )
@@ -30,6 +32,9 @@ type Event struct {
 	SubIndex uint8  `json:"subIndex"`
 	// Data is the value written.
 	Data []byte `json:"data"`
+	// LostBefore is how many events the handler's queue dropped since the
+	// event before this one ([WithReceiveHandler]).
+	LostBefore uint64 `json:"lostBefore,omitempty"`
 }
 
 // ConsumerStats counts what a [Consumer] did.
@@ -44,6 +49,16 @@ type ConsumerStats struct {
 	NotMappable   uint64 `json:"notMappable"`   // values for an object that is not PDO-mappable or not writable
 	WriteErrors   uint64 `json:"writeErrors"`   // values the dictionary refused
 	Applied       uint64 `json:"applied"`       // values written
+	// Lost counts MPDOs the transport or the subscription dropped before
+	// the consumer received them (canbus.Frame.LostBefore).
+	Lost uint64 `json:"lost"`
+	// Abandoned counts the writes whose hooks Close did not wait for.
+	Abandoned uint64 `json:"abandoned"`
+	// EventsDropped counts the events of the handlers dropped because
+	// their queue was full, or discarded by Close; HandlerAbandoned the
+	// handlers still running when Close returned.
+	EventsDropped    uint64 `json:"eventsDropped"`
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // Consumer is an MPDO consumer: RPDO n of a dictionary whose mapping
@@ -72,6 +87,9 @@ type Consumer struct {
 	pending []pdo.ErrorEvent
 	unwatch func()
 
+	rxQ  *deliver.Queue[Event]
+	errQ *deliver.Queue[pdo.ErrorEvent]
+
 	wake   chan struct{}
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -80,7 +98,7 @@ type Consumer struct {
 
 	st struct {
 		received, ignored, short, wrongMode, otherNode, notDispatched,
-		noObject, notMappable, writeErrors, applied atomic.Uint64
+		noObject, notMappable, writeErrors, applied, lost, abandoned atomic.Uint64
 	}
 }
 
@@ -100,6 +118,18 @@ func NewConsumer(bus canopen.Bus, d *od.Dictionary, n int, opts ...Option) (*Con
 	c.log = c.opt.log.With("mpdo", fmt.Sprintf("RPDO%d", n))
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.cfg = load(d, false, n)
+	if h := c.opt.onRx; h != nil {
+		c.rxQ = deliver.New("receive handler", c.opt.queue, c.log, func(ev Event, lost uint64) {
+			ev.LostBefore = lost
+			h(ev)
+		})
+	}
+	if h := c.opt.onError; h != nil {
+		c.errQ = deliver.New("error handler", c.opt.queue, c.log, func(ev pdo.ErrorEvent, lost uint64) {
+			ev.LostBefore = lost
+			h(ev)
+		})
+	}
 	return c, nil
 }
 
@@ -123,12 +153,18 @@ func (c *Consumer) SetEnabled(on bool) {
 
 // Stats returns a snapshot of the counters.
 func (c *Consumer) Stats() ConsumerStats {
-	return ConsumerStats{
+	st := ConsumerStats{
 		Received: c.st.received.Load(), Ignored: c.st.ignored.Load(), Short: c.st.short.Load(),
 		WrongMode: c.st.wrongMode.Load(), OtherNode: c.st.otherNode.Load(),
 		NotDispatched: c.st.notDispatched.Load(), NoObject: c.st.noObject.Load(),
 		NotMappable: c.st.notMappable.Load(), WriteErrors: c.st.writeErrors.Load(), Applied: c.st.applied.Load(),
+		Lost: c.st.lost.Load(), Abandoned: c.st.abandoned.Load(),
 	}
+	for _, q := range []deliver.Stats{c.rxQ.Stats(), c.errQ.Stats()} {
+		st.EventsDropped += q.Dropped + q.Discarded
+		st.HandlerAbandoned += q.Abandoned
+	}
+	return st
 }
 
 // Start subscribes to the COB-ID (when the RPDO is an active MPDO) before
@@ -158,9 +194,11 @@ func (c *Consumer) Start() error {
 
 // Close stops the goroutine, waits for it and removes the hooks and the
 // watcher. It is safe to call more than once and from several
-// goroutines: every call returns only when the goroutine has ended.
-// Called from a handler of the consumer it does not wait for that
-// goroutine, which ends when the handler returns.
+// goroutines, and from a handler or hook. A write whose dictionary hook
+// still runs is abandoned (it goes on on its own goroutine, the
+// dictionary refuses its writes) and counted (ConsumerStats.Abandoned).
+// Close waits at most one second for the queued events of the handlers,
+// then discards them and abandons a handler still running (counted).
 func (c *Consumer) Close() error {
 	c.mu.Lock()
 	if !c.closed {
@@ -184,6 +222,7 @@ func (c *Consumer) Close() error {
 	if id := goid.ID(); id == 0 || c.runID.Load() != id {
 		c.wg.Wait()
 	}
+	deliver.CloseAll(0, c.rxQ, c.errQ)
 	return nil
 }
 
@@ -204,7 +243,7 @@ func (c *Consumer) resubLocked() error {
 	}
 	f := key.Filter()
 	f.Remote = canbus.RemoteDataOnly
-	s, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{f}}))
+	s, err := c.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{f}}), canbus.WithOverflow(canbus.DropOldest))
 	if err != nil {
 		return fmt.Errorf("mpdo: RPDO%d: subscribe %v: %w", c.n, key, err)
 	}
@@ -248,6 +287,7 @@ func (c *Consumer) run() {
 		case <-c.wake:
 		case f, ok := <-frames:
 			if ok {
+				c.st.lost.Add(f.LostBefore)
 				c.receive(&f)
 			}
 		case <-done:
@@ -269,11 +309,11 @@ func (c *Consumer) report() {
 	evs := c.pending
 	c.pending = nil
 	c.mu.Unlock()
-	if c.opt.onError == nil {
+	if c.errQ == nil {
 		return
 	}
 	for _, ev := range evs {
-		callback.Do(c.log, "error handler", func() { c.opt.onError(ev) })
+		c.errQ.Push(ev)
 	}
 }
 
@@ -352,11 +392,9 @@ func (c *Consumer) handle(mode Mode, m Message) {
 		n = s
 	}
 	data := append([]byte(nil), m.Data[:n]...)
-	// The write runs the dictionary's write hooks and watchers, which are
-	// the application's code.
-	err = canopen.AbortGeneral
-	callback.Access(c.log, c.d, index, sub, true, func() { err = c.d.Write(index, sub, data) })
-	if err != nil {
+	// The write runs the dictionary's write hooks, which are the
+	// application's code: on a goroutine of their own, abandoned by Close.
+	if err = c.write(index, sub, data); err != nil {
 		c.st.writeErrors.Add(1)
 		c.log.Debug("write", "mpdo", m, "err", err)
 		return
@@ -367,8 +405,29 @@ func (c *Consumer) handle(mode Mode, m Message) {
 		c.setErrLocked(&c.objErr, false, EMCYDAMNoObject, nil)
 		c.mu.Unlock()
 	}
-	if h := c.opt.onRx; h != nil {
-		ev := Event{PDO: c.n, Message: m, Index: index, SubIndex: sub, Data: data}
-		callback.Do(c.log, "receive handler", func() { h(ev) })
+	if c.rxQ != nil {
+		c.rxQ.Push(Event{PDO: c.n, Message: m, Index: index, SubIndex: sub, Data: data})
 	}
+}
+
+// write writes a received value: a write that runs the application's
+// code (a hook) runs on a goroutine of its own, which Close abandons.
+func (c *Consumer) write(index uint16, sub uint8, data []byte) error {
+	if !odcode.Runs(c.d, index, sub, true) {
+		err := error(canopen.AbortGeneral)
+		fail := callback.Inline("dictionary hook", func() { err = c.d.Write(index, sub, data) })
+		fail.Report(c.log)
+		return err
+	}
+	var err error
+	fail, r := callback.CallCtx(c.ctx, 0, "dictionary hook", callback.Func(func() { err = c.d.Write(index, sub, data) }), nil)
+	switch {
+	case r == callback.Abandoned:
+		c.st.abandoned.Add(1)
+		return canopen.ErrClosed
+	case fail != nil:
+		fail.Report(c.log)
+		return canopen.AbortGeneral
+	}
+	return err
 }

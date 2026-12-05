@@ -65,7 +65,7 @@ Switch state global has no answer, so a slave that missed it can stay in the con
 
 #### Concurrency {#hdr-Concurrency}
 
-The master's services run on the caller's goroutine, one at a time; a service made of several (Configure, ConfigureNodeID, AssignAll, InquireAddress) runs as a whole before a service of another goroutine. The slave runs one goroutine between Start and Close; its handlers run on it, one call at a time, and must not block for long. A handler may call the slave's methods, and Close, which then does not wait for the goroutine the handler runs on. A handler that panics or calls runtime.Goexit is logged with its stack, and the slave goes on (a request the handler was to accept is refused). [WithAuthorizer](#func-withauthorizer) decides the configuration services before their handlers.
+The master's services run on the caller's goroutine, one at a time; a service made of several (Configure, ConfigureNodeID, AssignAll, InquireAddress) runs as a whole before a service of another goroutine. The slave runs one goroutine between Start and Close; its handlers run on a goroutine of their own while it waits, one call at a time, and must not block for long: no request is answered meanwhile. Close abandons a handler still running (SlaveStats.HandlerAbandoned) and does not wait for it. A handler may call the slave's methods, and Close. A handler that panics or calls runtime.Goexit is logged with its stack, and the slave goes on (a request the handler was to accept is refused). [WithAuthorizer](#func-withauthorizer) decides the configuration services before their handlers.
 
 ## Constants
 
@@ -815,7 +815,7 @@ Address returns the slave's LSS address.
 func (s *Slave) Close() error
 ```
 
-Close stops the slave and waits for it. It is safe to call more than once and from several goroutines: every call returns only when the slave's goroutine has ended. Called from a handler of the slave it does not wait for that goroutine, which ends when the handler returns.
+Close stops the slave and waits for it. It is safe to call more than once and from several goroutines, and from a handler. A handler still running is abandoned (it goes on on its own goroutine; the request it was to decide gets no response) and counted (SlaveStats.HandlerAbandoned).
 
 #### func (Slave) NodeID
 
@@ -943,7 +943,7 @@ func WithStateHandler(h func(State)) SlaveOption
 
 WithStateHandler calls h with every change of the LSS state.
 
-Like every handler of the slave, h runs on the slave's goroutine, one call at a time, and must not block for long: no request is answered while it runs. It may call the slave's methods, and [Slave.Close](#func-slave-close), which then does not wait for that goroutine. A handler that does not return normally is logged with its stack; a request it was to accept is refused.
+Like every handler of the slave, h runs one call at a time, on a goroutine of its own while the slave's goroutine waits, and must not block for long: no request is answered while it runs. It may call the slave's methods, and [Slave.Close](#func-slave-close); Close abandons a handler still running (see there). A handler that does not return normally is logged with its stack; a request it was to accept is refused.
 
 #### func WithStoreHandler
 
@@ -965,6 +965,8 @@ type SlaveStats struct {
 	NodeIDs    uint64 `json:"nodeIds"`    // node-IDs configured
 	Refused    uint64 `json:"refused"`    // configuration services answered with an error code
 	Stores     uint64 `json:"stores"`     // configurations stored
+	// HandlerAbandoned counts handlers still running when Close returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 ```
 

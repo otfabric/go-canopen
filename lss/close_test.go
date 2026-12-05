@@ -19,9 +19,10 @@ import (
 
 var slaveAddr = Address{Vendor: 0x29C, Product: 1, Revision: 1, Serial: 0xA}
 
-// TestSlaveEveryCloseWaits: while the slave's goroutine is inside a
-// handler, no Close returns; all return when the handler has returned.
-func TestSlaveEveryCloseWaits(t *testing.T) {
+// TestSlaveCloseAbandonsHandler: Close does not wait for a handler the
+// slave is running: every Close returns and the handler is counted as
+// abandoned.
+func TestSlaveCloseAbandonsHandler(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ports := testbus.Ports(t, 2)
 		m := startMaster(t, ports[0])
@@ -45,20 +46,19 @@ func TestSlaveEveryCloseWaits(t *testing.T) {
 				returned <- struct{}{}
 			}()
 		}
-		synctest.Wait()
-		if n := len(returned); n != 0 {
-			t.Fatalf("%d of %d Close calls returned while the handler was running", n, callers)
-		}
-		release()
 		for range callers {
 			<-returned
 		}
+		if n := s.Stats().HandlerAbandoned; n != 1 {
+			t.Errorf("%d handlers abandoned, want 1", n)
+		}
+		release()
 	})
 }
 
 // TestSlaveHandlerClosesSlave: a handler may call the slave's methods and
-// Close, which returns to it; a Close on another goroutine waits for the
-// handler.
+// Close, which returns to it; a Close on another goroutine returns too,
+// abandoning the handler.
 func TestSlaveHandlerClosesSlave(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ports := testbus.Ports(t, 2)
@@ -76,24 +76,14 @@ func TestSlaveHandlerClosesSlave(t *testing.T) {
 		if err := m.SwitchStateGlobal(context.Background(), Configuration); err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case <-closed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Close called from the handler did not return")
-		}
+		<-closed
 		other := make(chan struct{})
 		go func() {
 			_ = s.Close()
 			close(other)
 		}()
-		synctest.Wait()
-		select {
-		case <-other:
-			t.Fatal("Close on another goroutine returned while the handler was running")
-		default:
-		}
-		close(held)
 		<-other
+		close(held)
 	})
 }
 

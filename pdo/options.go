@@ -47,7 +47,35 @@ type ErrorEvent struct {
 	Active bool
 	// Err describes the error.
 	Err error
+	// LostBefore counts the error events of this RPDO dropped before this
+	// one because the handler did not take them in time (the queue of
+	// [WithEventQueue] was full): the handler has missed state changes.
+	LostBefore uint64
 }
+
+// ReceiveEvent is a PDO an [RPDO] has written to the dictionary
+// ([WithReceiveEventHandler]).
+type ReceiveEvent struct {
+	// PDO is the RPDO number.
+	PDO int
+	// Data is the PDO data; the handler's own.
+	Data []byte
+	// LostBefore counts the PDOs of this RPDO lost since the previous
+	// event: dropped by the bus subscription (RPDOStats.Dropped), replaced
+	// by a newer one before they were written (RPDOStats.Coalesced), not
+	// written because another access was in progress (RPDOStats.Busy), or
+	// dropped from the handler's queue (RPDOStats.EventsDropped). Zero
+	// means no gap.
+	LostBefore uint64
+}
+
+// DefaultEventQueue is how many events wait at most for the handlers of
+// an [RPDO] ([WithEventQueue]).
+const DefaultEventQueue = 64
+
+// DefaultClockTimeout is how long a PDO waits at most for the clock of
+// [WithClock]; past it, the system clock's time is used.
+const DefaultClockTimeout = 10 * time.Millisecond
 
 // Option configures a PDO service.
 type Option func(*options)
@@ -56,9 +84,12 @@ type options struct {
 	log      *slog.Logger
 	onError  func(ErrorEvent)
 	onRx     func(data []byte)
+	onRxEv   func(ReceiveEvent)
+	queue    int
 	fd, brs  bool
 	clock    func() time.Time
-	clockSet bool // WithClock: the application's clock, guarded
+	clockSet bool           // WithClock: the application's clock, guarded
+	clockS   *callback.Slot // its bounded calls
 }
 
 // WithLogger sets the logger (default: discard).
@@ -71,23 +102,42 @@ func WithLogger(l *slog.Logger) Option {
 }
 
 // WithErrorHandler sets the function an [RPDO] reports receive errors to.
-// It is called from the service goroutine, one call at a time, and must
-// not block for long: no PDO is received while it runs. It may call the
-// RPDO's methods, and [RPDO.Close], which then does not wait for that
-// goroutine. A handler that does not return normally is logged with its
-// stack, and the service goes on.
+// It is called in order, one call at a time, on a goroutine of the RPDO's
+// own, never on the goroutine receiving the PDOs, which goes on while it
+// runs: the events wait in a bounded queue ([WithEventQueue]; an event
+// lost on the way is counted and announced with the next one,
+// ErrorEvent.LostBefore). It may call the RPDO's methods, and
+// [RPDO.Close]. Close waits at most one second for the queued events;
+// past it a handler still running is left running and counted
+// (RPDOStats.HandlerAbandoned). A handler that does not return normally
+// is logged with its stack, and the next event is delivered.
 func WithErrorHandler(f func(ErrorEvent)) Option {
 	return func(o *options) { o.onError = f }
 }
 
 // WithReceiveHandler sets a function an [RPDO] calls after it has written
 // the data of a received PDO to the dictionary (for synchronous types, on
-// the SYNC that applies it), with the PDO data. It is called from the
-// goroutine that wrote the dictionary: the service goroutine, or the
-// caller of [RPDO.OnSync]. The same rules as for [WithErrorHandler]
-// apply; the data is the handler's own copy.
+// the SYNC that applies it), with the PDO data. The same rules as for
+// [WithErrorHandler] apply: it runs on a goroutine of the RPDO's own,
+// after the write, and the data is the handler's own copy. A gap is not
+// visible to it: [WithReceiveEventHandler] reports one.
 func WithReceiveHandler(f func(data []byte)) Option {
 	return func(o *options) { o.onRx = f }
+}
+
+// WithReceiveEventHandler is [WithReceiveHandler] with the number of PDOs
+// lost before each one (ReceiveEvent.LostBefore).
+func WithReceiveEventHandler(f func(ReceiveEvent)) Option {
+	return func(o *options) { o.onRxEv = f }
+}
+
+// WithEventQueue sets how many events wait at most for the handlers of
+// an [RPDO], and PDOs for the handler of a [Listener] (default
+// [DefaultEventQueue]; a value below 1 is 1). An event
+// that finds the queue full replaces the oldest waiting one, which is
+// counted and announced with the next event.
+func WithEventQueue(n int) Option {
+	return func(o *options) { o.queue = max(n, 1) }
 }
 
 // WithFD makes the PDO a CANopen FD PDO (CiA 1301): it is sent in CAN FD
@@ -109,7 +159,10 @@ func WithFD(brs bool) Option {
 
 // WithClock sets the clock the SYNC window (0x1007) is measured with
 // (default time.Now). It exists for tests; inhibit and event timers use
-// the system clock.
+// the system clock. The clock is called on a goroutine of its own, with no
+// lock held, and waited for at most [DefaultClockTimeout]; past it, or
+// while a call that took too long still runs, the system clock's time is
+// used and counted (RPDOStats.ClockTimeouts, TPDOStats.ClockTimeouts).
 func WithClock(now func() time.Time) Option {
 	return func(o *options) {
 		if now != nil {
@@ -125,9 +178,26 @@ func buildOptions(opts []Option) options {
 	}
 	o.log = callback.Logger(o.log)
 	if o.clockSet {
-		o.clock = guardClock(o.log, o.clock)
+		o.clockS = &callback.Slot{}
+		o.clock = guardClock(o.log, o.clockS, o.clock)
 	}
 	return o
+}
+
+func (o *options) queueSize() int {
+	if o.queue <= 0 {
+		return DefaultEventQueue
+	}
+	return o.queue
+}
+
+// clockTimeouts counts the calls of the clock of WithClock that took too
+// long or were not made because one still ran.
+func (o *options) clockTimeouts() uint64 {
+	if o.clockS == nil {
+		return 0
+	}
+	return o.clockS.Abandoned() + o.clockS.Refused()
 }
 
 // maxBits returns the mapping limit: [MaxBits] or, for CANopen FD,

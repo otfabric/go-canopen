@@ -5,7 +5,6 @@ package lss_test
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canbus/virtual"
@@ -36,7 +35,7 @@ func ExampleMaster_AssignAll() {
 
 	bus := open()
 	defer bus.Close()
-	m := lss.NewMaster(bus, lss.WithFastscanTimeout(5*time.Millisecond))
+	m := lss.NewMaster(bus)
 	_ = m.Start()
 	defer m.Close()
 	as, err := m.AssignAll(context.Background(), 10)

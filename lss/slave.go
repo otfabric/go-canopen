@@ -41,6 +41,8 @@ type SlaveStats struct {
 	NodeIDs    uint64 `json:"nodeIds"`    // node-IDs configured
 	Refused    uint64 `json:"refused"`    // configuration services answered with an error code
 	Stores     uint64 `json:"stores"`     // configurations stored
+	// HandlerAbandoned counts handlers still running when Close returned.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 }
 
 // SlaveOption configures a [Slave].
@@ -68,10 +70,11 @@ func WithSlaveLogger(l *slog.Logger) SlaveOption { return func(c *slaveConfig) {
 
 // WithStateHandler calls h with every change of the LSS state.
 //
-// Like every handler of the slave, h runs on the slave's goroutine, one
-// call at a time, and must not block for long: no request is answered
-// while it runs. It may call the slave's methods, and [Slave.Close],
-// which then does not wait for that goroutine. A handler that does not
+// Like every handler of the slave, h runs one call at a time, on a
+// goroutine of its own while the slave's goroutine waits, and must not
+// block for long: no request is answered while it runs. It may call the
+// slave's methods, and [Slave.Close]; Close abandons a handler still
+// running (see there). A handler that does not
 // return normally is logged with its stack; a request it was to accept
 // is refused.
 func WithStateHandler(h func(State)) SlaveOption { return func(c *slaveConfig) { c.state = h } }
@@ -174,7 +177,7 @@ func (s *Slave) Start() error {
 	return s.lc.Start(func(context.Context) (func(context.Context), error) {
 		flt := canbus.ExactStandard(MasterID)
 		flt.Remote = canbus.RemoteDataOnly
-		sub, err := s.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}))
+		sub, err := s.bus.Subscribe(canbus.WithFilters(canbus.FilterSet{Filters: []canbus.Filter{flt}}), canbus.WithOverflow(canbus.DropNewest))
 		if err != nil {
 			return nil, fmt.Errorf("lss: subscribe: %w", err)
 		}
@@ -197,6 +200,9 @@ func (s *Slave) Start() error {
 }
 
 func (s *Slave) send(ctx context.Context, f *canbus.Frame) {
+	if ctx.Err() != nil {
+		return // closed: nothing more is sent
+	}
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	err := s.bus.Send(sctx, f)
@@ -213,18 +219,28 @@ func (s *Slave) send(ctx context.Context, f *canbus.Frame) {
 }
 
 // Close stops the slave and waits for it. It is safe to call more than
-// once and from several goroutines: every call returns only when the
-// slave's goroutine has ended. Called from a handler of the slave it does
-// not wait for that goroutine, which ends when the handler returns.
+// once and from several goroutines, and from a handler. A handler still
+// running is abandoned (it goes on on its own goroutine; the request it
+// was to decide gets no response) and counted
+// (SlaveStats.HandlerAbandoned).
 func (s *Slave) Close() error {
 	s.lc.Close()
 	return nil
 }
 
-// call calls a handler of the application; one that does not return
-// normally is logged and reported as false.
+// call calls a handler of the application on a goroutine of its own,
+// which Close abandons; one that does not return normally is logged and
+// reported as false, as is one abandoned.
 func (s *Slave) call(name string, f func()) bool {
-	return callback.Do(s.cfg.log, name, f)
+	fail, r := callback.CallCtx(s.lc.Context(), 0, name, callback.Func(f), nil)
+	if r == callback.Abandoned {
+		s.mu.Lock()
+		s.stats.HandlerAbandoned++
+		s.mu.Unlock()
+		return false
+	}
+	fail.Report(s.cfg.log)
+	return fail == nil
 }
 
 // errHandler is the error of a handler that did not return normally: the
@@ -233,8 +249,10 @@ var errHandler = errors.New("lss: the handler did not return normally")
 
 // callErr is call for a handler that returns an error.
 func (s *Slave) callErr(name string, f func() error) error {
-	err := errHandler
-	s.call(name, func() { err = f() })
+	var err error
+	if !s.call(name, func() { err = f() }) {
+		return errHandler
+	}
 	return err
 }
 

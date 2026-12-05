@@ -29,14 +29,19 @@
 // Every long-running service has Start, which subscribes before it
 // returns so that no frame is missed afterwards, and Close, which stops it
 // and waits for its goroutine; Close is safe to call more than once and
-// from several goroutines. Callbacks (handler options) run on the
-// service's goroutine, one call at a time (the state, reset and boot-up
-// handlers of a [Slave] on the goroutine that caused the change), and
-// must not block for long. A callback may call the service's methods,
-// and its Close, which then does not wait for the goroutine the callback
-// runs on. A callback that panics or calls runtime.Goexit (it runs on a
-// goroutine of its own while the service waits) is logged with its stack
-// ("callback did not return normally"), and the service goes on. A
+// from several goroutines, and its wait for the application's code is
+// bounded. Callbacks never run on the goroutine that receives frames or
+// supervises: the event handlers (heartbeat, guard, state, command) run
+// on a delivery goroutine of the service, one call at a time, fed by a
+// bounded queue that drops its oldest event when full and counts it
+// (EventsDropped, LostBefore); the handlers a [Slave] must wait for (the
+// Authorizer, the transition, reset and boot-up handlers) run on a
+// goroutine of their own with a bounded wait ([WithHandlerTimeout]),
+// after which they are abandoned and counted. A callback may call the
+// service's methods, and its Close, which then does not wait for the
+// goroutine the callback runs on. A callback that panics or calls
+// runtime.Goexit is logged with its stack ("callback did not return
+// normally"), and the service goes on. A
 // [Slave] asks the application about every command addressed to it
 // before executing it ([WithAuthorizer]; a refused command is discarded,
 // as NMT has no response) and reports each decision

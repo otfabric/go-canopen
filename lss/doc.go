@@ -134,10 +134,12 @@
 // service made of several (Configure, ConfigureNodeID, AssignAll,
 // InquireAddress) runs as a whole before a service of another goroutine.
 // The slave runs one goroutine between Start and Close; its handlers run
-// on it, one call at a time, and must not block for long. A handler may
-// call the slave's methods, and Close, which then does not wait for the
-// goroutine the handler runs on. A handler that panics or calls
-// runtime.Goexit is logged with its stack, and the slave goes on (a
-// request the handler was to accept is refused). [WithAuthorizer] decides
+// on a goroutine of their own while it waits, one call at a time, and
+// must not block for long: no request is answered meanwhile. Close
+// abandons a handler still running (SlaveStats.HandlerAbandoned) and
+// does not wait for it. A handler may call the slave's methods, and
+// Close. A handler that panics or calls runtime.Goexit is logged with its
+// stack, and the slave goes on (a request the handler was to accept is
+// refused). [WithAuthorizer] decides
 // the configuration services before their handlers.
 package lss

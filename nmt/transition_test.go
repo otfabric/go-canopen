@@ -174,9 +174,9 @@ func TestTransitionHandlerFails(t *testing.T) {
 	}
 }
 
-// TestCloseDuringTransition: Close waits for a transition an NMT command
-// started (the slave's goroutine runs it); the transition completes, and
-// nothing changes the state afterwards.
+// TestCloseDuringTransition: Close does not wait for the transition
+// handler of a transition an NMT command started: it abandons it, the
+// transition completes, and nothing changes the state afterwards.
 func TestCloseDuringTransition(t *testing.T) {
 	g := newGate(canopen.StateStopped)
 	ev := newEvents[StateChange]()
@@ -189,11 +189,13 @@ func TestCloseDuringTransition(t *testing.T) {
 	go func() { _ = s.Close(); close(closed) }()
 	select {
 	case <-closed:
-		t.Fatal("Close returned while the slave's goroutine runs a transition")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waits for the transition handler")
 	}
 	close(g.release)
-	<-closed
+	if n := s.Stats().HandlerTimeouts; n != 1 {
+		t.Errorf("%d handlers abandoned, want 1", n)
+	}
 	if s.State() != canopen.StateStopped {
 		t.Fatalf("state %v after the transition", s.State())
 	}

@@ -29,11 +29,14 @@
 //     its PDOs too. The producer only sends: the PDOs process the node's
 //     own SYNC on a goroutine of their own, within the synchronous window
 //     (0x1007) measured from the SYNC's transmission, so a dictionary hook
-//     or PDO handler that blocks does not delay the network's SYNC. SYNCs
-//     sent while the PDOs still process an earlier one are coalesced: the
-//     latest waits, the ones it replaced are counted in
-//     [Stats.OwnSYNCCoalesced]. A received SYNC is still processed on the
-//     SYNC consumer's goroutine.
+//     or PDO handler that blocks does not delay the network's SYNC. Each
+//     PDO whose processing runs the application's code takes a SYNC on a
+//     goroutine of its own (pdo.TPDO.QueueSync, pdo.RPDO.QueueSync): a
+//     SYNC that arrives while the PDO still processes an earlier one
+//     waits, a later one replaces it and the replaced one is counted by
+//     the PDO (pdo.TPDOStats.SyncsDropped, pdo.RPDOStats.Coalesced), so
+//     one PDO that blocks delays no other. The same holds for a received
+//     SYNC.
 //   - TIME consumer and producer (0x1012 bits 31 and 30).
 //   - Every RPDO and TPDO whose communication and mapping objects exist,
 //     with the reconfiguration rules of CiA 301 installed (pdo.Protect).
@@ -161,22 +164,30 @@
 // and watchers they installed on the dictionary: a dictionary may be
 // given to successive nodes (see [od.Dictionary.HookCount]). Close is
 // safe to call more than once and from several goroutines; every call
-// returns only when the node's goroutines have ended. After it the node
-// sends nothing: [Node.SetState], [Node.Reset] and [Node.SendTime] fail
-// with canopen.ErrClosed, as the methods of its services do, and a reset
-// in progress sends no boot-up message.
+// returns only when the node's services have stopped, and its wait for
+// the application's code is bounded: a hook, store call or handler still
+// running is abandoned (it goes on on its own goroutine, the dictionary
+// refuses its writes) and counted ([Stats.HandlerAbandoned] and the
+// services' counters). After it the node sends nothing: [Node.SetState],
+// [Node.Reset] and [Node.SendTime] fail with canopen.ErrClosed, as the
+// methods of its services do, and a reset in progress sends no boot-up
+// message.
 //
-// Callbacks (the options' handlers, and the dictionary's hooks and
-// watchers when a service accesses the dictionary) run on the goroutines
-// of the services, one call at a time per service, and must not block
-// for long: the service does nothing else meanwhile. A callback may call
-// the node's methods, and Close: Close then does not wait for the
+// The application's code never runs on a goroutine that receives frames
+// or supervises. The options' handlers run on delivery goroutines of the
+// node, one call at a time and in order, fed by bounded queues
+// ([WithEventQueue]) that drop their oldest event when full and count it
+// ([Stats.EventsDropped], the events' LostBefore). The dictionary's hooks
+// run on a goroutine of their own while the service that accesses the
+// dictionary waits; its watchers run on the dictionary's own goroutine
+// (see od.Watcher). The store of [WithStore] runs as a bounded
+// transaction ([WithStoreTimeouts], [ErrStoreUncertain]). A callback may
+// call the node's methods, and Close: Close then does not wait for the
 // goroutine the callback runs on, which ends when the callback returns.
-// A callback that panics or calls runtime.Goexit (it runs on a goroutine
-// of its own while the service waits) is logged at error level with its
-// stack ("callback did not return normally", [WithLogger]), and the node
-// goes on: a request whose hook did so is refused with
-// canopen.AbortGeneral.
+// A callback that panics or calls runtime.Goexit is logged at error
+// level with its stack ("callback did not return normally",
+// [WithLogger]), and the node goes on: a request whose hook did so is
+// refused with canopen.AbortGeneral.
 //
 // The application decides the operations a peer asks of the node at the
 // node's boundary: SDO (or USDO) transfers with sdo.WithAuthorizer in

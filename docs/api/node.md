@@ -20,7 +20,7 @@ Package node is a complete CANopen device (CiA 301) built from an object diction
   - SDO server on 0x1200 (or the default COB-IDs).
   - Heartbeat producer (0x1017) and consumer (0x1016); node guarding responder with life guarding (0x100C, 0x100D).
   - EMCY producer (0x1014, 0x1015, error register 0x1001, error history 0x1003), available to the application as [Node.EMCY](#func-node-emcy).
-  - SYNC consumer (0x1005), which drives the synchronous PDOs, and SYNC producer (with 0x1006 and 0x1019), which runs while 0x1005 bit 30 is set and a period (0x1006) is configured; the node's own SYNC drives its PDOs too. The producer only sends: the PDOs process the node's own SYNC on a goroutine of their own, within the synchronous window (0x1007) measured from the SYNC's transmission, so a dictionary hook or PDO handler that blocks does not delay the network's SYNC. SYNCs sent while the PDOs still process an earlier one are coalesced: the latest waits, the ones it replaced are counted in [Stats.OwnSYNCCoalesced](#func-stats-ownsynccoalesced). A received SYNC is still processed on the SYNC consumer's goroutine.
+  - SYNC consumer (0x1005), which drives the synchronous PDOs, and SYNC producer (with 0x1006 and 0x1019), which runs while 0x1005 bit 30 is set and a period (0x1006) is configured; the node's own SYNC drives its PDOs too. The producer only sends: the PDOs process the node's own SYNC on a goroutine of their own, within the synchronous window (0x1007) measured from the SYNC's transmission, so a dictionary hook or PDO handler that blocks does not delay the network's SYNC. Each PDO whose processing runs the application's code takes a SYNC on a goroutine of its own (pdo.TPDO.QueueSync, pdo.RPDO.QueueSync): a SYNC that arrives while the PDO still processes an earlier one waits, a later one replaces it and the replaced one is counted by the PDO (pdo.TPDOStats.SyncsDropped, pdo.RPDOStats.Coalesced), so one PDO that blocks delays no other. The same holds for a received SYNC.
   - TIME consumer and producer (0x1012 bits 31 and 30).
   - Every RPDO and TPDO whose communication and mapping objects exist, with the reconfiguration rules of CiA 301 installed (pdo.Protect).
 
@@ -71,9 +71,9 @@ With [WithProgram](#func-withprogram) the node serves the program download objec
 
 #### Close and callbacks {#hdr-Close_and_callbacks}
 
-[Node.Close](#func-node-close) closes every service, and the services remove the hooks and watchers they installed on the dictionary: a dictionary may be given to successive nodes (see [od.Dictionary.HookCount](https://pkg.go.dev/github.com/otfabric/go-canopen/od#Dictionary.HookCount)). Close is safe to call more than once and from several goroutines; every call returns only when the node's goroutines have ended. After it the node sends nothing: [Node.SetState](#func-node-setstate), [Node.Reset](#func-node-reset) and [Node.SendTime](#func-node-sendtime) fail with canopen.ErrClosed, as the methods of its services do, and a reset in progress sends no boot-up message.
+[Node.Close](#func-node-close) closes every service, and the services remove the hooks and watchers they installed on the dictionary: a dictionary may be given to successive nodes (see [od.Dictionary.HookCount](https://pkg.go.dev/github.com/otfabric/go-canopen/od#Dictionary.HookCount)). Close is safe to call more than once and from several goroutines; every call returns only when the node's services have stopped, and its wait for the application's code is bounded: a hook, store call or handler still running is abandoned (it goes on on its own goroutine, the dictionary refuses its writes) and counted ([Stats.HandlerAbandoned](#func-stats-handlerabandoned) and the services' counters). After it the node sends nothing: [Node.SetState](#func-node-setstate), [Node.Reset](#func-node-reset) and [Node.SendTime](#func-node-sendtime) fail with canopen.ErrClosed, as the methods of its services do, and a reset in progress sends no boot-up message.
 
-Callbacks (the options' handlers, and the dictionary's hooks and watchers when a service accesses the dictionary) run on the goroutines of the services, one call at a time per service, and must not block for long: the service does nothing else meanwhile. A callback may call the node's methods, and Close: Close then does not wait for the goroutine the callback runs on, which ends when the callback returns. A callback that panics or calls runtime.Goexit (it runs on a goroutine of its own while the service waits) is logged at error level with its stack ("callback did not return normally", [WithLogger](#func-withlogger)), and the node goes on: a request whose hook did so is refused with canopen.AbortGeneral.
+The application's code never runs on a goroutine that receives frames or supervises. The options' handlers run on delivery goroutines of the node, one call at a time and in order, fed by bounded queues ([WithEventQueue](#func-witheventqueue)) that drop their oldest event when full and count it ([Stats.EventsDropped](#func-stats-eventsdropped), the events' LostBefore). The dictionary's hooks run on a goroutine of their own while the service that accesses the dictionary waits; its watchers run on the dictionary's own goroutine (see od.Watcher). The store of [WithStore](#func-withstore) runs as a bounded transaction ([WithStoreTimeouts](#func-withstoretimeouts), ErrStoreUncertain). A callback may call the node's methods, and Close: Close then does not wait for the goroutine the callback runs on, which ends when the callback returns. A callback that panics or calls runtime.Goexit is logged at error level with its stack ("callback did not return normally", [WithLogger](#func-withlogger)), and the node goes on: a request whose hook did so is refused with canopen.AbortGeneral.
 
 The application decides the operations a peer asks of the node at the node's boundary: SDO (or USDO) transfers with sdo.WithAuthorizer in [WithSDOServerOptions](#func-withsdoserveroptions) (usdo.WithAuthorizer in [WithUSDOServerOptions](#func-withusdoserveroptions)), NMT commands with [WithNMTAuthorizer](#func-withnmtauthorizer), LSS configuration with lss.WithAuthorizer in [WithLSS](#func-withlss). A CAN frame names no sender: none of them authenticates a peer (SECURITY.md).
 
@@ -88,6 +88,21 @@ const (
 ```
 
 Error behaviour values of 0x1029 sub-index 1.
+
+```go
+const (
+	DefaultStoreTimeout      = 5 * time.Second
+	DefaultResetStoreTimeout = 500 * time.Millisecond
+)
+```
+
+DefaultStoreTimeout and DefaultResetStoreTimeout are the bounds of [WithStoreTimeouts](#func-withstoretimeouts).
+
+```go
+const DefaultEventQueue = 256
+```
+
+DefaultEventQueue is how many events wait at most for each handler of the application ([WithEventQueue](#func-witheventqueue)).
 
 ```go
 const IndexErrorBehaviour uint16 = 0x1029
@@ -108,6 +123,12 @@ var ErrNoStore = errors.New("node: no parameter store")
 ```
 
 ErrNoStore reports a store or restore request on a node without [WithStore](#func-withstore).
+
+```go
+var ErrStoreUncertain = errors.New("node: the parameter store did not answer in time: outcome unknown")
+```
+
+ErrStoreUncertain reports a store transaction that did not end within its bound ([WithStoreTimeouts](#func-withstoretimeouts)): the store's call goes on on its own goroutine, and whether the parameters were saved is not known. Every transaction is refused until that call returns.
 
 ## Types
 
@@ -140,8 +161,12 @@ type Node struct {
 	// heartbeat (node-ID) and life guarding (0) losses
 	// active PDO error codes and the PDOs reporting them
 
-	// serialises parameter saves and restores
+	// storeSem is the reservation of the parameter store: one
+	// transaction at a time (store.go).
+
 	// removes the dictionary hooks the node registered
+
+	// the application's handlers
 
 	// The PDOs' processing of the node's own SYNC runs on a goroutine of
 	// its own (ownSyncs), not on the SYNC producer's: the producer only
@@ -182,7 +207,9 @@ func (n *Node) Close() error
 
 Close stops the node and its services and waits for them. The node sends nothing more (in particular no state change is announced). It is safe to call more than once and from several goroutines: every call returns only when the services have stopped.
 
-A handler of the node, and a dictionary hook the node's services call, may call Close: Close then does not wait for the goroutine that handler runs on, which ends when the handler returns; a Close on another goroutine still waits for it. From a handler called by Start, Start returns [canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed).
+Close is bounded: a dictionary hook, store call or handler of the application that is still running is abandoned (it goes on on its own goroutine, and the dictionary refuses its writes) and counted ([Stats.HandlerAbandoned](#func-stats-handlerabandoned) and the services' counters), and the queued events of the application's handlers are delivered within one second.
+
+A handler of the node, and a dictionary hook the node's services call, may call Close: Close then does not wait for that handler. From a handler called by Start, Start returns [canopen.ErrClosed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrClosed).
 
 #### func (Node) Dictionary
 
@@ -294,7 +321,7 @@ SYNCProducer returns the SYNC producer (0x1005), or nil.
 func (n *Node) SaveParameters(group uint8) error
 ```
 
-SaveParameters saves the current values of a group of parameters (the sub-index of 0x1010: [store.All](https://pkg.go.dev/github.com/otfabric/go-canopen/store#All), [store.Communication](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Communication), [store.Application](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Application), [store.Manufacturer](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Manufacturer)) to the store of [WithStore](#func-withstore), as a write of "save" to 0x1010 does. The parameters are the sub-objects with access rw ([store.Parameter](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Parameter)). Values saved earlier for other groups are kept.
+SaveParameters saves the current values of a group of parameters (the sub-index of 0x1010: [store.All](https://pkg.go.dev/github.com/otfabric/go-canopen/store#All), [store.Communication](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Communication), [store.Application](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Application), [store.Manufacturer](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Manufacturer)) to the store of [WithStore](#func-withstore), as a write of "save" to 0x1010 does. The parameters are the sub-objects with access rw ([store.Parameter](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Parameter)). Values saved earlier for other groups are kept. It fails with an error wrapping [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy) while another store transaction runs, and with one wrapping ErrStoreUncertain when the store does not answer in time ([WithStore](#func-withstore)).
 
 #### func (Node) SendTime
 
@@ -400,6 +427,14 @@ func WithEMCYOptions(opts ...emcy.Option) Option
 
 WithEMCYOptions passes options to the node's emergency producer after the node's own (for example emcy.WithFDInfo or emcy.WithFDLayout for CANopen FD, or emcy.WithHistory).
 
+#### func WithEventQueue
+
+```go
+func WithEventQueue(n int) Option
+```
+
+WithEventQueue sets how many events wait at most for each handler of the application (default DefaultEventQueue; a value below 1 is 1). An event that finds the queue full replaces the oldest waiting one, which is counted ([Stats.EventsDropped](#func-stats-eventsdropped)) and announced with the next event (the LostBefore field of the events that have one).
+
 #### func WithFD
 
 ```go
@@ -414,7 +449,7 @@ WithFD makes the node a CANopen FD device (CiA 1301), with bit rate switching wh
 func WithHeartbeatHandler(h func(nmt.HeartbeatEvent)) Option
 ```
 
-WithHeartbeatHandler calls h with every event of the node's heartbeat consumer (0x1016): boot-ups, state changes, losses and resumptions of the nodes it hears. It runs on the consumer's goroutine, one event at a time, and must not block for long.
+WithHeartbeatHandler calls h with every event of the node's heartbeat consumer (0x1016): boot-ups, state changes, losses and resumptions of the nodes it hears. It runs as [WithStateHandler](#func-withstatehandler) describes, after the node's own reaction to the event (the emergency of a loss, the error behaviour of 0x1029) and never delays it.
 
 #### func WithLSS
 
@@ -454,7 +489,7 @@ The SDO server stops answering when it receives a reset or stop command addresse
 func WithNMTCommandHandler(h func(nmt.CommandEvent)) Option
 ```
 
-WithNMTCommandHandler calls h with the decision about every NMT command addressed to the node (nmt.WithCommandHandler), before the command is executed and, for a refused reset, after the SDO server was replaced (the requests received from then on are answered).
+WithNMTCommandHandler calls h with the decision about every NMT command addressed to the node (nmt.WithCommandHandler); for a refused reset, after the SDO server was replaced (the requests received from then on are answered). It runs as [WithStateHandler](#func-withstatehandler) describes: the command may have been executed by the time it runs.
 
 #### func WithProgram
 
@@ -478,9 +513,9 @@ WithSDOServerOptions passes options (timeout, block size, maximum size...) to th
 func WithStateHandler(h func(nmt.StateChange)) Option
 ```
 
-WithStateHandler calls h after every NMT state change of the node, once the node's services have been enabled or disabled for the state the node is in. It runs on the goroutine that changed the state (the NMT slave's for an NMT command; the heartbeat consumer's or the guarding responder's for the error behaviour of 0x1029; the caller's for Start, [Node.SetState](#func-node-setstate) and [Node.Reset](#func-node-reset)) and must not block for long. Changes made by different goroutines call it concurrently, in either order: read [Node.State](#func-node-state) for the state that holds.
+WithStateHandler calls h after every NMT state change of the node, once the node's services have been enabled or disabled for the state the node is in.
 
-Like every handler of the node, it may call the node's methods other than [Node.Reset](#func-node-reset), and [Node.Close](#func-node-close) (see there). A handler that does not return normally is logged with its stack ("callback did not return normally") and the node goes on.
+Like every handler of the application the node calls, it runs on a goroutine of the node's own, one event at a time and in order, never on a goroutine of the node's services: the services go on while it runs. The events wait in a bounded queue ([WithEventQueue](#func-witheventqueue)); an event that finds it full replaces the oldest waiting one, and the next event the handler gets counts it (StateChange.LostBefore). The state may have changed again by the time the handler runs: read [Node.State](#func-node-state) for the state that holds. A handler may call the node's methods, and [Node.Close](#func-node-close), which then waits at most one second for the other handlers and does not wait for the calling one. A handler that does not return normally is logged with its stack ("callback did not return normally") and the next event is delivered.
 
 #### func WithStore
 
@@ -490,13 +525,23 @@ func WithStore(s store.Store) Option
 
 WithStore keeps the node's parameters in s (CiA 301 store and restore, see package store): the saved values are loaded when the node is created (New fails when s cannot be read) and after every NMT reset (those of the areas the reset restores), and when the dictionary has 0x1010 and 0x1011 (store.AddObjects adds them) writes of "save" and "load" to them save the current values of a group of parameters and delete them ([Node.SaveParameters](#func-node-saveparameters), [Node.RestoreDefaults](#func-node-restoredefaults)). Reads of their sub-indices 1..4 return 1 (on command).
 
+One store transaction runs at a time: a save, restore or LSS store requested while another runs fails at once with an error wrapping [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy) (over SDO: abort 0x08000021, local control), also one requested from the store's own Save or Load. Each transaction is bounded ([WithStoreTimeouts](#func-withstoretimeouts)): past the bound the caller gets an error wrapping ErrStoreUncertain (over SDO: abort 0x06060000), the store's call goes on on its own goroutine and every transaction is refused until it returns ([Stats.StoreAbandoned](#func-stats-storeabandoned), [Stats.StoreBusy](#func-stats-storebusy)). An NMT reset waits for a transaction in progress and for the load of the stored parameters at most its own bound; past it the reset goes on with the values the dictionary holds, logs a warning and counts it ([Stats.StoreResetSkipped](#func-stats-storeresetskipped)), so that the NMT commands after the reset are executed.
+
+#### func WithStoreTimeouts
+
+```go
+func WithStoreTimeouts(transaction, reset time.Duration) Option
+```
+
+WithStoreTimeouts bounds the calls of the store of [WithStore](#func-withstore): transaction bounds a save, a restore of the defaults and the LSS store (default DefaultStoreTimeout), reset the load of the stored parameters in an NMT reset, the wait for a transaction in progress included (default DefaultResetStoreTimeout). A value that is not positive keeps the default. See [WithStore](#func-withstore) for what happens past a bound.
+
 #### func WithTimeHandler
 
 ```go
 func WithTimeHandler(h func(timestamp.Event)) Option
 ```
 
-WithTimeHandler calls h with every TIME message the node consumes (0x1012 bit 31 set) while it is pre-operational or operational. It runs on the TIME consumer's goroutine and must not block for long.
+WithTimeHandler calls h with every TIME message the node consumes (0x1012 bit 31 set) while it is pre-operational or operational. It runs as [WithStateHandler](#func-withstatehandler) describes.
 
 #### func WithTimePeriod
 
@@ -533,11 +578,29 @@ type Stats struct {
 	// Suppressed counts EMCY, SYNC and TIME messages not sent because
 	// the node was not pre-operational or operational.
 	Suppressed uint64 `json:"suppressed"`
-	// OwnSYNCCoalesced counts SYNCs the node produced whose PDO
-	// processing did not run because the PDOs were still processing an
-	// earlier SYNC and a later one replaced it: only the latest waiting
-	// SYNC is processed. The SYNCs themselves were sent on time.
+	// OwnSYNCCoalesced counts SYNCs the node produced that were not
+	// handed to the PDOs because the hand-over of an earlier one had not
+	// run yet and a later one replaced it. The SYNCs themselves were sent
+	// on time. A PDO still processing an earlier SYNC counts the ones it
+	// skips itself (pdo.TPDOStats.SyncsDropped, pdo.RPDOStats.Coalesced).
 	OwnSYNCCoalesced uint64 `json:"ownSyncCoalesced"`
+	// EventsDropped counts events of the application's handlers dropped
+	// because the handler's queue was full, or discarded by Close
+	// ([WithEventQueue]).
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers of the application still running
+	// when Close stopped waiting for them.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	// LogsDropped counts log records the node and its services dropped
+	// because the logger's handler did not take them in time.
+	LogsDropped uint64 `json:"logsDropped"`
+	// StoreBusy counts store transactions refused because another one
+	// ran; StoreAbandoned those that did not end within their bound
+	// (outcome unknown); StoreResetSkipped the NMT resets that went on
+	// without the stored parameters ([WithStore]).
+	StoreBusy         uint64 `json:"storeBusy"`
+	StoreAbandoned    uint64 `json:"storeAbandoned"`
+	StoreResetSkipped uint64 `json:"storeResetSkipped"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
 	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)

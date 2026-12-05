@@ -5,6 +5,7 @@ package node
 import (
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/emcy"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/lss"
 	"github.com/otfabric/go-canopen/mpdo"
 	"github.com/otfabric/go-canopen/nmt"
@@ -25,11 +26,29 @@ type Stats struct {
 	// Suppressed counts EMCY, SYNC and TIME messages not sent because
 	// the node was not pre-operational or operational.
 	Suppressed uint64 `json:"suppressed"`
-	// OwnSYNCCoalesced counts SYNCs the node produced whose PDO
-	// processing did not run because the PDOs were still processing an
-	// earlier SYNC and a later one replaced it: only the latest waiting
-	// SYNC is processed. The SYNCs themselves were sent on time.
+	// OwnSYNCCoalesced counts SYNCs the node produced that were not
+	// handed to the PDOs because the hand-over of an earlier one had not
+	// run yet and a later one replaced it. The SYNCs themselves were sent
+	// on time. A PDO still processing an earlier SYNC counts the ones it
+	// skips itself (pdo.TPDOStats.SyncsDropped, pdo.RPDOStats.Coalesced).
 	OwnSYNCCoalesced uint64 `json:"ownSyncCoalesced"`
+	// EventsDropped counts events of the application's handlers dropped
+	// because the handler's queue was full, or discarded by Close
+	// ([WithEventQueue]).
+	EventsDropped uint64 `json:"eventsDropped"`
+	// HandlerAbandoned counts handlers of the application still running
+	// when Close stopped waiting for them.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	// LogsDropped counts log records the node and its services dropped
+	// because the logger's handler did not take them in time.
+	LogsDropped uint64 `json:"logsDropped"`
+	// StoreBusy counts store transactions refused because another one
+	// ran; StoreAbandoned those that did not end within their bound
+	// (outcome unknown); StoreResetSkipped the NMT resets that went on
+	// without the stored parameters ([WithStore]).
+	StoreBusy         uint64 `json:"storeBusy"`
+	StoreAbandoned    uint64 `json:"storeAbandoned"`
+	StoreResetSkipped uint64 `json:"storeResetSkipped"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
 	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)
@@ -60,6 +79,8 @@ func (n *Node) Stats() Stats {
 	s := Stats{
 		NodeID: n.slave.NodeID(), State: n.slave.State(),
 		Resets: n.resets.Load(), Suppressed: n.suppressed.Load(), OwnSYNCCoalesced: n.syncCoalesced.Load(),
+		LogsDropped: callback.LogDropped(n.log),
+		StoreBusy:   n.storeBusy.Load(), StoreAbandoned: n.storeAbandoned.Load(), StoreResetSkipped: n.storeSkipped.Load(),
 		NMT: n.slave.Stats(), EMCY: n.emcy.Stats(),
 		TPDO: make(map[int]pdo.TPDOStats, len(n.tpdos)),
 		RPDO: make(map[int]pdo.RPDOStats, len(n.rpdos)),
@@ -100,5 +121,7 @@ func (n *Node) Stats() Stats {
 	if n.usdoS != nil {
 		s.USDO = n.usdoS.Stats()
 	}
+	qs := n.q.stats()
+	s.EventsDropped, s.HandlerAbandoned = qs.Dropped+qs.Discarded, qs.Abandoned
 	return s
 }

@@ -46,6 +46,8 @@ type HeartbeatProducer struct {
 	node   canopen.NodeID
 	period time.Duration
 	stats  HeartbeatProducerStats
+
+	stateSlot callback.Slot
 }
 
 // NewHeartbeatProducer returns the heartbeat producer of a node. Options:
@@ -137,7 +139,7 @@ func (p *HeartbeatProducer) run(ctx context.Context) {
 }
 
 func (p *HeartbeatProducer) send(ctx context.Context) {
-	st := stateOf(p.cfg.log, p.state)
+	st := stateOf(ctx, &p.stateSlot, &p.cfg, p.state)
 	p.mu.Lock()
 	node := p.node
 	if st == canopen.StateInitialising || st == canopen.StateUnknown {

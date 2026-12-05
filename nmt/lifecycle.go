@@ -3,6 +3,7 @@
 package nmt
 
 import (
+	"context"
 	"log/slog"
 	"time"
 
@@ -37,6 +38,9 @@ type config struct {
 	authorize   Authorizer
 	onCommand   func(CommandEvent)
 	fd, brs     bool
+
+	queue          int           // WithEventQueue
+	handlerTimeout time.Duration // WithHandlerTimeout
 }
 
 // frame returns f as the service sends it: classical, or with [WithFD] a
@@ -64,11 +68,22 @@ func newConfig(opts []Option) config {
 
 var discard = slog.New(slog.DiscardHandler)
 
-// stateOf calls a state source, which is the application's code: one
-// that does not return normally is logged and counts as Unknown.
-func stateOf(log *slog.Logger, state func() canopen.NMTState) canopen.NMTState {
+// stateOf calls a state source. The library's own ([Slave.State]) runs
+// inline. The application's runs in slot with a bounded wait (the
+// handler timeout, and ctx): one that does not return in time, or does
+// not return normally, counts as Unknown, as does a call made while an
+// earlier one it abandoned still runs.
+func stateOf(ctx context.Context, slot *callback.Slot, cfg *config, state func() canopen.NMTState) canopen.NMTState {
+	if callback.IsLibrary(state) {
+		return state()
+	}
 	st := canopen.StateUnknown
-	callback.Do(log, "state source", func() { st = state() })
+	var got canopen.NMTState
+	fail, r := slot.Call(ctx, cfg.timeout(), "state source", callback.Func(func() { got = state() }))
+	fail.Report(cfg.log)
+	if fail == nil && r == callback.Returned {
+		st = got
+	}
 	return st
 }
 
@@ -107,14 +122,17 @@ func WithLifeGuarding(guardTime time.Duration, lifeTimeFactor uint8) Option {
 
 // WithStateHandler calls h for every NMT state change of a [Slave], after
 // the slave took the new state (and after the handler of
-// [WithTransitionHandler] returned). It runs on the goroutine that caused
-// the change (the slave's for NMT
-// commands, the caller's for Start, SetState and Reset) and must not
-// block for long. Two changes made by different goroutines call it
-// concurrently, in either order: read [Slave.State] for the state that
-// holds. It may call the slave's methods, [Slave.Close] included (see
-// there). A handler that does not return normally is logged and the
-// slave goes on, as for every handler of this package.
+// [WithTransitionHandler] returned). h runs on a goroutine of its own,
+// one call at a time, in the order of the changes; neither the slave nor
+// the goroutine that caused the change waits for it, so a slow handler
+// delays no NMT command. Changes wait in a bounded queue
+// ([WithEventQueue]); when it is full the oldest is dropped, counted
+// (SlaveStats.EventsDropped) and announced with the next change
+// (StateChange.LostBefore): read [Slave.State] for the state that holds.
+// It may call the slave's methods, [Slave.Close] included, which waits a
+// bounded time for the queued changes and abandons a call still running
+// (SlaveStats.HandlerAbandoned). A handler that does not return normally
+// is logged and the slave goes on, as for every handler of this package.
 func WithStateHandler(h func(StateChange)) Option { return func(c *config) { c.onState = h } }
 
 // WithTransitionHandler calls h for every NMT state change of a [Slave]
@@ -129,34 +147,51 @@ func WithStateHandler(h func(StateChange)) Option { return func(c *config) { c.o
 // The slave makes one transition at a time: a state change by another
 // goroutine (an NMT command, [Slave.SetState], [Slave.Reset]) waits
 // until h returned and the state was taken. h runs on a goroutine of its
-// own while the goroutine making the change waits, and must not block
-// for long; it must not change the slave's state ([Slave.SetState],
-// [Slave.Reset]): the change would wait for h. A handler that does not
-// return normally is logged and the slave takes the new state all the
-// same (NMT has no response that could refuse a command once executed;
-// [WithAuthorizer] decides before).
+// own while the goroutine making the change waits, at most the handler
+// timeout ([WithHandlerTimeout], and [Slave.Close]): past it the slave
+// takes the new state, counts the call (SlaveStats.HandlerTimeouts) and
+// leaves it running; until it returns, the next transitions are made
+// without calling h (SlaveStats.HandlersSkipped). A state change that h
+// requests ([Slave.SetState], [Slave.Reset]) fails with an error
+// wrapping [canopen.ErrBusy]. A handler that does not return normally is
+// logged and the slave takes the new state all the same (NMT has no
+// response that could refuse a command once executed; [WithAuthorizer]
+// decides before).
 func WithTransitionHandler(h func(StateChange)) Option { return func(c *config) { c.onTransit = h } }
 
 // WithResetHandler calls h during an NMT reset of a [Slave], after the
 // dictionary areas were restored (see [WithDictionary]) and before the
 // boot-up message: the place to reload stored parameters or reinitialise
-// the application. It runs on the goroutine that does the reset (the
-// slave's for an NMT command, the caller's for [Slave.Reset]), may call
-// [Slave.Close] and must not call [Slave.Reset].
+// the application. It runs on a goroutine of its own while the goroutine
+// that does the reset (the slave's for an NMT command, the caller's for
+// [Slave.Reset]) waits, at most the handler timeout
+// ([WithHandlerTimeout], and [Slave.Close]): past it the reset goes on,
+// the call is counted (SlaveStats.HandlerTimeouts) and left running, and
+// later resets do not call h until it returned
+// (SlaveStats.HandlersSkipped). It may call [Slave.Close]; a
+// [Slave.Reset] from h fails with an error wrapping [canopen.ErrBusy].
 func WithResetHandler(h func(ResetKind)) Option { return func(c *config) { c.onReset = h } }
 
 // WithBootUpHandler calls h just before a [Slave] sends its boot-up
-// message (at Start and after every reset), on the goroutine that sends
-// it: the moment the node stops being Initialising, for services that
-// must not act on frames received earlier. It must not block. It may call
+// message (at Start and after every reset): the moment the node stops
+// being Initialising, for services that must not act on frames received
+// earlier. It runs on a goroutine of its own while the goroutine that
+// sends the message waits, at most the handler timeout
+// ([WithHandlerTimeout]); past it the message is sent and the call is
+// counted and left running, as for [WithResetHandler]. It may call
 // [Slave.Close]: the boot-up message is then not sent.
 func WithBootUpHandler(h func()) Option { return func(c *config) { c.onBootUp = h } }
 
 // WithHeartbeatHandler calls h for the events of a [HeartbeatConsumer],
-// on its goroutine, one at a time; h must not block for long: while it
-// runs no heartbeat is processed. It may call the consumer's methods,
-// and [HeartbeatConsumer.Close], which then does not wait for the
-// goroutine the handler runs on.
+// on a goroutine of its own, one at a time, in order. The consumer does
+// not wait for it: a slow handler delays no heartbeat processing and no
+// timeout of any node. Events wait in a bounded queue
+// ([WithEventQueue]); when it is full the oldest is dropped, counted
+// (HeartbeatConsumerStats.EventsDropped) and announced with the next
+// event (HeartbeatEvent.LostBefore). It may call the consumer's methods,
+// and [HeartbeatConsumer.Close], which waits a bounded time for the
+// queued events and abandons a call still running
+// (HeartbeatConsumerStats.HandlerAbandoned).
 func WithHeartbeatHandler(h func(HeartbeatEvent)) Option {
 	return func(c *config) { c.onHeartbeat = h }
 }
@@ -173,7 +208,12 @@ func WithHeartbeatHandler(h func(HeartbeatEvent)) Option {
 func WithFD(brs bool) Option { return func(c *config) { c.fd, c.brs = true, brs } }
 
 // WithGuardHandler calls h for the events of a [GuardMaster] or a
-// [GuardResponder], on its goroutine, one at a time; h must not block
-// for long. It may call the service's methods, and its Close, which then
-// does not wait for the goroutine the handler runs on.
+// [GuardResponder], on a goroutine of its own, one at a time, in order.
+// The service does not wait for it: a slow handler delays no guard
+// request and no life guarding. Events wait in a bounded queue
+// ([WithEventQueue]); when it is full the oldest is dropped, counted
+// (GuardStats.EventsDropped) and announced with the next event
+// (GuardEvent.LostBefore). It may call the service's methods, and its
+// Close, which waits a bounded time for the queued events and abandons a
+// call still running (GuardStats.HandlerAbandoned).
 func WithGuardHandler(h func(GuardEvent)) Option { return func(c *config) { c.onGuard = h } }

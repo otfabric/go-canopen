@@ -5,6 +5,224 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.10.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.9.0
+
+### Summary
+
+The application's code no longer runs on, or holds up, the goroutines
+that receive frames, supervise other nodes or keep time. Handlers are
+delivered through bounded queues whose losses are counted and announced
+(`EventsDropped`, `LostBefore`); the waits for decisions, NMT handlers,
+clocks and the parameter store are bounded; the USDO server runs each
+access of the application's code on its own goroutine; and `Close`
+abandons a callback that blocks instead of waiting for it. Requires
+go-canbus v0.12.0. Migration notes:
+[docs/upgrading.md](docs/upgrading.md#to-v0100).
+
+Policy 1.9 (otfabric/engineering, CONC-R01/R02): this release closes the
+open items of the policy 1.8 review (`audit/reviews/policy-1.8/go-canopen.md`),
+COP-1 and COP-3 to COP-7 and COP-9 to COP-11, and the item of the drive's
+callbacks found since. The callback regression matrix (C1 to C12) is in
+TESTING.md. The policy 1.8 review rated the heartbeat handler finding
+(COP-7) Medium and not security-relevant; that rating was wrong: it is
+security-relevant and fixed under "Security" below.
+
+### Security
+
+- A slow application handler, hook, parameter store
+  or log handler held up the processing of other nodes' frames: heartbeat
+  and node guarding supervision, NMT command execution, SYNC and RPDO
+  processing with its deadline monitoring, other clients' USDO
+  transfers, and EMCY reception; frames the bus dropped meanwhile were
+  not counted. Fixed: that code runs on goroutines of its own with
+  bounded queues or bounded waits, and the losses are counted. Affected:
+  v0.1.0 to v0.9.0.
+- `cia402.Drive` queued its `OnTransition` and
+  `OnError` calls without bound while one was slow. Fixed: the queue is
+  bounded (`DriveConfig.EventQueue`, `DefaultEventQueue` 256), and the
+  calls it drops are counted (`Drive.EventsDropped`). Affected: v0.1.0 to
+  v0.9.0.
+
+### Breaking
+
+No exported identifier is removed or changed (gorelease against v0.9.0:
+additions only). The behaviour changes:
+
+- **Asynchronous handlers.** `nmt` (heartbeat, guard, state and command
+  handlers), `emcy`, `syncobj` and `timestamp` consumers, `pdo` (RPDO
+  receive and error handlers, the `Listener`), `mpdo`, `usdo.WithEvents`,
+  the `node` handlers and `cia402.DriveConfig.OnError` and
+  `OnTransition` are called on a delivery goroutine of the service, in
+  order, one call at a time; the service does not wait for them. Each
+  queue is bounded (`WithEventQueue`, the package's `DefaultEventQueue`);
+  when full it drops its oldest event, counts it (`EventsDropped`) and
+  announces it with the next one (`LostBefore`, new on every event type).
+- **Asynchronous watchers.** `od` watchers run on a goroutine of the
+  dictionary's own after the write returned; a sub-object that changes
+  again before they ran is delivered once with its latest value
+  (`od.WatcherStats`); `Dictionary.SyncWatchers` waits for them.
+- **Asynchronous logging.** Every service's logger hands its records to
+  a goroutine of its own through a bounded queue (`node.Stats.LogsDropped`).
+- **Bounded NMT slave.** The Authorizer and the transition, reset and
+  boot-up handlers of `nmt.Slave` run with a bounded wait
+  (`nmt.WithHandlerTimeout`, default 1 s): past it a command is refused
+  with `canopen.ErrLateDecision`, or the transition goes on, and the
+  handler is not called again until it returned
+  (`SlaveStats.HandlerTimeouts`, `HandlersSkipped`). `SetState` and
+  `Reset` from the transition handler fail with `canopen.ErrBusy`
+  (before: deadlock); `Reset` honours its context while another reset
+  runs.
+- **Bounded `Close`.** `Close` of every service, the node and the master
+  abandons a handler, hook, decision or store call still running (it goes
+  on on its own goroutine; the dictionary refuses the writes it makes
+  from then on with `canopen.ErrClosed`), counts it (`HandlerAbandoned`,
+  `usdo.ServerStats.Abandoned`, `mpdo.ConsumerStats.Abandoned`) and
+  delivers queued events for at most one second.
+- **Parameter store transactions.** `node.WithStore` calls run as bounded
+  transactions (`node.WithStoreTimeouts`, defaults 5 s and 500 ms for the
+  load of a reset). A transaction past its bound fails with the new
+  `node.ErrStoreUncertain`, and every transaction is refused with
+  `canopen.ErrBusy` (a remote "save" or "load": SDO abort 0x08000021)
+  until the store's call returns. `SaveParameters` from `Store.Save`
+  fails with `ErrBusy` (before: deadlock). A reset that cannot load in
+  time goes on with the dictionary's values (`Stats.StoreResetSkipped`).
+- **Bounded clocks.** `pdo.WithClock`, `emcy.WithFDClock` and
+  `timestamp.WithClock` run on a goroutine of their own, at most
+  `DefaultClockTimeout` (10 ms), never under the service's lock; past it
+  the PDO uses the system clock, the EMCY time 0, and the TIME producer
+  skips that message (`ClockTimeouts`, `ClockFailures`).
+- **PDOs.** An RPDO with a write hook of the application writes on a
+  goroutine of its own and applies the latest PDO (`RPDOStats.Coalesced`);
+  the node hands a received SYNC to each PDO (`TPDO.QueueSync`,
+  `RPDO.QueueSync`), so one PDO's hook delays no other.
+- **USDO server.** Accesses that run the application's code run on a
+  goroutine per access, bounded by `WithMaxSessions`; one more is
+  refused with `AbortBusy`.
+- **Subscriptions.** go-canbus v0.12.0 is required. Its default overflow
+  policy is DropOldest. go-canopen states the policy of every
+  subscription it makes: DropNewest for SDO, USDO and LSS (the protocol
+  state expects the oldest frame waiting; a dropped newer frame ends in
+  the protocol's timeout or abort), DropOldest for NMT, heartbeat, node
+  guarding, SYNC, TIME, EMCY, RPDO, MPDO, the TPDO's remote requests, the
+  PDO listener and the master's error-control monitor. Frames the bus
+  reports lost before a delivered one (`canbus.Frame.LostBefore`) are
+  counted (`RPDOStats.Dropped`, `emcy.ConsumerStats.Dropped`,
+  `mpdo.ConsumerStats.Lost`, `pdo.ListenerStats.Lost`) and announced
+  with the next event.
+
+Consumers in the organisation (go.mod files, searched read-only on
+2026-12-05): canopenctl and canopen-interop (`own/go-canopen`), both on
+v0.8.0 and go-canbus v0.11.1. Their handlers (canopenctl `nmt`,
+`emcy`, `simulate`; canopen-interop heartbeat, master events) already
+return at once and count their own drops, so the asynchronous delivery
+needs no change; they can add the new `EventsDropped` and `LostBefore`
+to their summaries. canopen-interop's MPDO receive scenario counts
+dictionary writes with a watcher: with coalesced watchers, two MPDOs to
+the same sub-object before the watcher runs count once, so the adapter
+should count `mpdo.ConsumerStats.Applied` or use distinct objects when it
+moves to v0.10.0. canopenctl's own bus subscriptions (`monitor`, `mpdo`)
+follow go-canbus v0.12.0's default, which its own release assesses.
+Neither calls `SaveParameters` from a store, `SetState` from a
+transition handler, or relies on `Close` waiting for a handler.
+
+### Added
+
+- `EventsDropped`, `HandlerAbandoned` and `WithEventQueue` /
+  `DefaultEventQueue` on the services with handlers; `LostBefore` on
+  every event type; `nmt.WithHandlerTimeout`, `DefaultHandlerTimeout`,
+  `SlaveStats.HandlerTimeouts`, `HandlersSkipped`.
+- `pdo.WithReceiveEventHandler` (`ReceiveEvent`), `RPDOStats.Dropped`,
+  `Coalesced`, `ClockTimeouts`, `TPDOStats.SyncsDropped`,
+  `ClockTimeouts`, `TPDO.QueueSync`, `RPDO.QueueSync`,
+  `ListenerStats.Lost`, `DefaultClockTimeout`.
+- `emcy.ConsumerStats.Dropped`, `ProducerStats.ClockFailures`,
+  `DefaultClockTimeout`; `timestamp.ProducerStats.ClockFailures`,
+  `DefaultClockTimeout`; `mpdo.ConsumerStats.Lost`, `Abandoned`.
+- `node.ErrStoreUncertain`, `WithStoreTimeouts`, `DefaultStoreTimeout`,
+  `DefaultResetStoreTimeout`, `Stats.StoreBusy`, `StoreAbandoned`,
+  `StoreResetSkipped`, `LogsDropped`.
+- `od.Dictionary.SyncWatchers`, `WatcherStats`.
+- `usdo.ServerStats.Abandoned`, `EventsDropped`; `sdo`, `lss`, `master`
+  `HandlerAbandoned`.
+- `cia402.DriveConfig.EventQueue`, `Logger`, `Drive.EventsDropped`,
+  `DefaultEventQueue`.
+
+### Fixed
+
+- A slow heartbeat or node guarding handler, or a slow log handler, no
+  longer stops the supervision of other nodes.
+- A slow NMT state, reset or transition handler no longer holds up the
+  next NMT commands; `Slave.Reset` honours its context.
+- A slow store no longer holds up NMT resets and commands; a store that
+  does not answer is reported as uncertain.
+- One PDO's slow hook no longer stops other synchronous PDOs or the
+  RPDO's deadline monitoring; after a stall the RPDO applies the latest
+  PDO and counts what was lost.
+- One USDO client's slow hook no longer makes other clients' transfers
+  time out.
+- EMCY messages lost under load are counted and announced.
+- `cia402.Drive` callbacks are bounded.
+- `Close` returns within its bound while a callback blocks.
+- `pdo.WithClock` is no longer called under the PDO's lock.
+- `SaveParameters` from `Store.Save` and `SetState` from the transition
+  handler fail with `ErrBusy` instead of deadlocking.
+
+### Tests
+
+- The callback regression matrix C1 to C12 (TESTING.md) with a test per
+  row and type, among them `nmt` `TestHeartbeatSupervisionWhileHandlerBlocks`,
+  `TestGuardRequestsWhileHandlerBlocks`, `TestCommandsWhileStateHandlerBlocks`;
+  `pdo` `TestRPDODeadlineWhileHandlerBlocks`, `TestRPDOLatestAfterStall`;
+  `node` `TestReceivedSyncWhileHookBlocks`, `TestNMTWhileSaveBlocks`,
+  `TestStoreTransactionOutcomes`; `usdo` `TestServerHookBlocksOneSession`,
+  `TestServerAccessesBoundedBySessions`; `emcy` `TestConsumerWhileHandlerBlocks`;
+  `cia402` `TestDriveCallbacksBounded`.
+- Replaced, because `Close` no longer waits for a blocked callback:
+  `TestServerEveryCloseWaits` (`sdo`, `usdo`), `TestSlaveEveryCloseWaits`
+  (`lss`), `TestNodeEveryCloseWaits`, `TestMasterEveryCloseWaits` by the
+  `Close...Abandons...` and `Close...Bounds...` tests; `TestLogger` and
+  `TestLoggerGoexit` (`internal/callback`) by `TestLoggerDelivers`,
+  `TestLoggerIsolation`, `TestLoggerOwnership`, `TestLoggerFailures`.
+- `node` `TestNewRefusesMalformedServiceObjects` (a guard time or COB-ID
+  TIME object without sub-index 00h: `New` fails and leaves no
+  goroutine); `usdo` `TestServerSegmentedDownloadBoundedBySessions` (the
+  last segment of a download is refused with `AbortBusy` while
+  `WithMaxSessions` accesses run).
+- Deterministic timing. The `lss` Fastscan and AssignAll tests listened
+  on the wall clock, where silence is the "no" answer: on a loaded host a
+  virtual bus slave answered after the window, so a device was missed or
+  a measured window came out wider than expected. They now run in
+  synctest bubbles: `TestFastscanList`, `TestFastscanNone`,
+  `TestFastscanSelect`, `TestAssignAll`, `TestAssignAllLimits`,
+  `TestAssignAllConflict`, `TestCheckSelected`, `TestFastscanVerifyLost`,
+  `TestFastscanOnlyConfirm`, `TestAssignAllWrongIdentity`,
+  `TestAssignAllSetNodeIDFails`, `TestAssignAllLastNodeID`,
+  `TestAssignAllLelySlaves`, `TestAssignAllLelySlavesLimits`,
+  `TestFastscanListLostAnswer`, `TestFastscanSelectLateSlave`,
+  `TestFastscanRemeasure`, `TestFastscanBoundPerPart`,
+  `TestFastscanAlwaysAcknowledged`, `TestAssignAllLostSelectionAck`,
+  `TestMonkeyAssignAll` and `TestMonkeyFastscanList`.
+  `ExampleMaster_AssignAll` uses the default window.
+- `e2e` `TestHostileLSS` "answers without a request" waited 20 ms for
+  200 unsolicited answers to reach the master; one still in transit when
+  the inquiry was sent is its answer as far as LSS can tell (answers name
+  no request). It runs in a synctest bubble and waits with
+  `synctest.Wait` until every frame is delivered.
+- `master` `TestManagerConfigTimeoutRetried` checks that each slow write
+  timed out and was repeated (the hook entered, the SDO client's
+  timeouts counted, boot completed), no longer that the repeated write
+  reached the hook: the late confirmation of the first write confirms
+  the repeat, and the reset that follows can discard it.
+
+### Dependencies
+
+- go-canbus v0.11.1 → v0.12.0.
+
+---
+
 ## v0.9.0
 
 **Date:** 2026-12-04

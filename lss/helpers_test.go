@@ -14,11 +14,13 @@ import (
 	"github.com/otfabric/go-canopen/internal/testbus"
 )
 
-// testWindow is the Fastscan window of the tests: the production
-// default. Virtual bus slaves answer within microseconds on an idle host,
-// but silence means "no" in Fastscan, so a shorter window turns scheduler
-// delays on a loaded host (parallel packages, -race) into lost devices.
-// The Fastscan tests run in parallel, which hides most of the waiting.
+// testWindow is the Fastscan window of the tests. Silence means "no" in
+// Fastscan, so on the wall clock a scheduler delay longer than the window
+// on a loaded host (parallel packages, -race) loses a device or widens a
+// measured window. The Fastscan and AssignAll tests therefore run in
+// synctest bubbles: time advances only when every goroutine of the test
+// waits, so a virtual bus slave always answers within the window and a
+// late one (late) is late by exactly its delay.
 const testWindow = 10 * time.Millisecond
 
 func checkLeaks(t testing.TB) {
