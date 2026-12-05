@@ -92,6 +92,14 @@ type Node struct {
 	// state the slave takes (or took) in its transition (stMu).
 	stMu    sync.Mutex
 	applied canopen.NMTState
+	// svc is the NMT state the node's services act in, the state State
+	// reports: Pre-operational from the moment the servers answer, just
+	// before the boot-up message, and the state of each later transition
+	// once the services were switched to it. serving is the state the
+	// servers are switched to, set before they are: the services that
+	// check the state of a request (the program device) read it, so a
+	// server enabled for a state never serves in an older one.
+	svc, serving atomic.Uint32
 
 	mu   sync.Mutex // guards srv, stop, deferred and unhook
 	srv  *sdo.Server
@@ -163,6 +171,8 @@ func New(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Node, error) {
 		lost: map[canopen.NodeID]bool{}, pdoErr: map[uint16]map[int]bool{},
 		storeSem: make(chan struct{}, 1),
 	}
+	n.svc.Store(uint32(canopen.StateInitialising))
+	n.serving.Store(uint32(canopen.StateInitialising))
 	if err := n.cfg.checkServerOptions(); err != nil {
 		return nil, err
 	}
@@ -604,17 +614,22 @@ func (n *Node) closeServices() {
 }
 
 // onTransition switches the services to the state the slave is about
-// to take: the slave takes it, and reports it (State, heartbeat, node
-// guarding, the state handler), only once this returned. So a node never
-// reports Operational before its PDOs run, nor Pre-operational, Stopped
-// or Initialising while they still run (CiA 301 v4.0.2 9.4.2.2.3:
-// transitioning to Operational creates all PDOs). The slave makes one
-// transition at a time.
+// to take: the slave takes it, and reports it (nmt.Slave.State,
+// heartbeat, node guarding, the state handler), only once this returned.
+// So the slave never reports Operational before the node's PDOs run, nor
+// Pre-operational, Stopped or Initialising while they still run (CiA 301
+// v4.0.2 9.4.2.2.3: transitioning to Operational creates all PDOs).
+// [Node.State] takes the new state once the services were switched, the
+// services that check the state of a request (the program device)
+// before, so none of them serves in the old state on a server already
+// switched to the new one. The slave makes one transition at a time.
 func (n *Node) onTransition(sc nmt.StateChange) {
 	n.stMu.Lock()
 	defer n.stMu.Unlock()
 	n.applied = sc.To
+	n.serving.Store(uint32(sc.To))
 	n.applyLocked(sc.To)
+	n.svc.Store(uint32(sc.To))
 }
 
 // applyState switches the services to the state of the last transition
@@ -681,8 +696,13 @@ func (n *Node) onState(sc nmt.StateChange) {
 // not answered (the server is started before the boot-up message so that
 // a master reacting to it at once finds it ready). The USDO server of a
 // CANopen FD node, disabled while the node is Initialising, is enabled
-// here for the same reason.
+// here for the same reason. The service state ([Node.State]) becomes
+// Pre-operational first, so a request the servers answer from now on,
+// before the slave took Pre-operational after sending the boot-up
+// message, is served in Pre-operational (program control needs it).
 func (n *Node) onBootUp() {
+	n.serving.Store(uint32(canopen.StatePreOperational))
+	n.svc.Store(uint32(canopen.StatePreOperational))
 	n.mu.Lock()
 	srv := n.srv
 	n.mu.Unlock()
@@ -1067,8 +1087,19 @@ func (n *Node) onDriveError(code uint16) {
 // [Node.SetNodeID]).
 func (n *Node) NodeID() canopen.NodeID { return n.slave.NodeID() }
 
-// State returns the NMT state.
-func (n *Node) State() canopen.NMTState { return n.slave.State() }
+// State returns the NMT state the node's services act in. It is
+// Pre-operational from the moment the node's servers answer, just before
+// the boot-up message, while the NMT slave (nmt.Slave.State), the
+// heartbeat and the node guarding responder follow the boot-up message:
+// they report Initialising until it was sent. In each later transition
+// State takes the new state once the services were switched to it, and
+// the slave right after. A boot-up message that cannot be sent leaves the
+// slave Initialising while State reports Pre-operational, the state the
+// servers answer in.
+func (n *Node) State() canopen.NMTState { return canopen.NMTState(n.svc.Load()) }
+
+// servingState is the state the servers are switched to (Node.serving).
+func (n *Node) servingState() canopen.NMTState { return canopen.NMTState(n.serving.Load()) }
 
 // SetState changes the NMT state locally: Operational, Pre-operational or
 // Stopped (an application that starts on its own, or stops after a fatal

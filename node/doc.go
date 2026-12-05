@@ -71,6 +71,16 @@
 // PDO inactive"), and the node enters Operational with the PDOs that are
 // usable, as CiA 301 has a PDO that is not valid not exist.
 //
+// At boot-up the node has two states for a moment. [Node.State] reports
+// Pre-operational from the moment the node's servers answer, just before
+// the boot-up message, while the NMT slave (nmt.Slave.State), the
+// heartbeat and the node guarding responder follow the boot-up message:
+// they report Initialising until it was sent, so the boot-up message is
+// the first error control message of the node. A master that answers
+// the boot-up message at once (program control, configuration) is served
+// in Pre-operational. EMCY, SYNC and TIME messages, and [Stats].State,
+// follow the NMT slave.
+//
 // # Resets
 //
 // After an NMT reset the services continue with the restored dictionary:

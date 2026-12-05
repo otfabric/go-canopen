@@ -698,7 +698,7 @@ func TestManagerSoftwareUpdate(t *testing.T) {
 				t.Fatalf("status %s (%v)", ev.Status, ev.Err)
 			}
 			if got := f.seq(); got != tc.seq {
-				t.Fatalf("sequence %q", got)
+				t.Fatalf("sequence %q (status %s, err %v)", got, ev.Status, ev.Err)
 			}
 		})
 	}

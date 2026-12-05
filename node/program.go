@@ -14,7 +14,9 @@ func (n *Node) installProgram() error {
 		return nil
 	}
 	cfg := *n.cfg.program
-	cfg.State = n.slave.State
+	// The state the servers are switched to: they answer before the slave
+	// left Initialising, and before it takes each later state.
+	cfg.State = n.servingState
 	dev, err := program.Attach(n.d, cfg)
 	if err != nil {
 		return fmt.Errorf("node: %w", err)

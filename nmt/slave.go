@@ -495,7 +495,13 @@ func (s *Slave) Reset(ctx context.Context, kind ResetKind) error {
 	return s.reset(ctx, kind, 0)
 }
 
-// State returns the current NMT state.
+// State returns the current NMT state, the state the heartbeat and the
+// node guarding responder report. It follows the boot-up message: the
+// slave is Initialising until the boot-up message was sent, and takes
+// Pre-operational after it. The services the boot-up handler enables
+// ([WithBootUpHandler]) answer just before the boot-up message; a node
+// that serves requests in that moment keeps their state itself (the node
+// package's Node.State reports Pre-operational from then on).
 func (s *Slave) State() canopen.NMTState {
 	s.mu.Lock()
 	defer s.mu.Unlock()

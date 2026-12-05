@@ -12,8 +12,10 @@ that version as the release notes. Add the section, headed exactly
 
 ### Summary
 
-Reliability fix: abort or resume a block transfer correctly when frames
-are lost. When the first segment of an SDO block (after the first block)
+Reliability fixes.
+
+First, abort or resume a block transfer correctly when frames are lost.
+When the first segment of an SDO block (after the first block)
 was lost, the receiver repeated its previous acknowledgement, which the
 sender took for an acknowledgement of the block it had just sent, and
 skipped that block. Between go-canopen peers, which always indicate the
@@ -21,8 +23,22 @@ size and offer the CRC, the transfer aborted instead of recovering;
 with a peer that indicates no size and uses no CRC (CiA 301 allows
 both), it completed with the block missing. The receiver now asks for
 the block again. Segmented SDO and every USDO transfer type were checked
-the same way and detect each lost frame (toggle bit, counter, size). No
-exported identifier changes (gorelease against v0.10.0).
+the same way and detect each lost frame (toggle bit, counter, size).
+
+Second, a booting node serves a master that answers its boot-up message
+at once in Pre-operational (#50). The node's servers answer from just
+before the boot-up message, so that such a master finds them ready, but
+the program device checked the NMT slave's state, which becomes
+Pre-operational only after the boot-up message was sent: a program
+control request (0x1F51) received in that moment was refused (abort
+0x08000022), and `master.DownloadProgram` ended in `BootUpdateFailed`.
+The node now has two states for that moment: `Node.State` reports
+Pre-operational from the moment the node's servers answer, just before
+the boot-up message, while `nmt.Slave.State` and the heartbeat follow
+the boot-up message, which stays the first error control message of
+the node.
+
+No exported identifier changes (gorelease against v0.10.0).
 
 Reference: CiA 301 itself is not held (LIMITATIONS.md), so no clause or
 page of it is cited. go-canopen's acknowledgement of a block names the
@@ -64,6 +80,20 @@ transfer that times out can be repeated (`WithRetries`).
   completed without the block). A second copy of the last segment taken
   (a frame the bus delivers twice) no longer counts as a segment of the
   next block.
+- node: the program device (program control, 0x1F51) checks the state
+  the node's servers are switched to instead of the NMT slave's, so a
+  request they answer just before the boot-up message is sent, or while
+  a later transition switches them, is served in the new state.
+  `Node.State` reports Pre-operational from the moment the node's
+  servers answer, just before the boot-up message, while
+  `nmt.Slave.State`, the heartbeat, the node guarding responder,
+  `Stats.State` and the EMCY, SYNC and TIME producers follow the
+  boot-up message as before. Who notices: an application that reads
+  `Node.State` while the node boots sees Pre-operational a moment
+  earlier; if the boot-up message cannot be sent, the slave stays
+  Initialising while `Node.State` reports Pre-operational, the state the
+  servers answer in. In later transitions `Node.State` changes once the
+  services were switched, as before.
 
 ### Tests
 
@@ -72,6 +102,17 @@ transfer that times out can be repeated (`WithRetries`).
   received twice on a virtual bus, in a synctest bubble. Each transfer
   either recovers with the right data or fails with an abort or a
   timeout; against v0.10.0, four SDO cases completed with wrong data.
+- `node` `TestProgramControlBeforeBootUpSent` and
+  `TestStateBeforeBootUpSent`: the bus holds the node's boot-up message
+  (synctest bubble). Program control is accepted and `Node.State` is
+  Pre-operational while it is held, and no heartbeat precedes the
+  boot-up message. Against v0.10.0 both fail (abort 0x08000022, state
+  Initialising).
+- `nmt` `TestNoHeartbeatBeforeBootUp`: with the boot-up send held after
+  the boot-up handler ran, the slave is Initialising and the heartbeat
+  producer sends nothing; the boot-up message is the first frame.
+- `master` `TestManagerSoftwareUpdate` reports the event's error when
+  the program sequence differs.
 
 ---
 
