@@ -18,7 +18,9 @@ subscription with it now read it with `Subscription.Ready()` and
 `TryReceive()`, and announce a loss on the frame that follows it. No
 exported identifier is added, removed or changed. A minor release: the
 loss counts some events carry move to another event, and an application
-gets go-canbus v0.14.0's changes on its own subscriptions.
+gets go-canbus v0.14.0's changes on its own subscriptions. It also
+fixes a node whose SDO server an NMT reset during `Node.Start` left
+silent (since v0.3.0).
 
 ### Breaking
 
@@ -87,6 +89,30 @@ gets go-canbus v0.14.0's changes on its own subscriptions.
   without `WithXL`.
 - ARCHITECTURE.md says how the service goroutines read their
   subscriptions.
+- `master.IndexBootTime` says what ends a network boot-up that waits
+  without limit (0): the slaves' boot-up, the context of `BootNetwork`,
+  a newer network boot-up or `Close`.
+
+### Fixed
+
+- node: an NMT reset (reset node or reset communication, to the node or
+  to all nodes) received while `Node.Start` ran, before the node's NMT
+  slave received commands, could leave the node's SDO server ignoring
+  every request until the next reset. The SDO server, which also
+  observes the NMT commands to stop answering at a reset, observed that
+  reset and disabled itself, but the NMT slave did not see it, so no
+  reset followed to replace the server. A CiA 302 manager that resets
+  the network while a mandatory slave starts then waited for that slave
+  until its boot time ran out, without limit with boot time 0.
+  Affected: v0.3.0 to v0.10.1. Now an SDO server started with
+  `sdo.WithFenced` (as `node` starts it) subscribes to requests and NMT
+  commands only at `Server.Fence`, which `node` calls once its NMT slave
+  receives commands, just before the boot-up message: the server
+  observes no NMT command the slave misses. A reset after the boot-up
+  still stops the server and resets the node. Who notices: an
+  application that starts an `sdo.Server` with `WithFenced`: before
+  `Fence` the server is not subscribed (it answered nothing before
+  either).
 
 ### Tests
 
@@ -102,6 +128,15 @@ gets go-canbus v0.14.0's changes on its own subscriptions.
   the answer to its second request and then saw that answer in the next
   round, before the boot-up message (CI, 2 of 2 runs at one head; about
   1 in 500 locally, also on v0.10.1).
+- `node` `TestResetBeforeNMTSlaveRuns` has a reset communication of all
+  nodes delivered just before the NMT slave subscribes, then uploads
+  from the node and resets it; it fails without the fix. `sdo`
+  `TestServerFencedObservesNoEarlierReset`, `TestServerFencedClose`,
+  `TestServerFenceClosedBus` and `TestServerStartClosedBus` cover the
+  server started fenced. `master` `TestNetworkBootResetsBounded` ended
+  with "BootNetwork did not return" about once in 1500 to 4000 runs
+  under load, on v0.10.1 too (and once in a local `-race` run): this
+  reset reached the mandatory slave while it started.
 
 ---
 

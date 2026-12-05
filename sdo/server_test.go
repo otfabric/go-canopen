@@ -414,3 +414,93 @@ func TestServerWithFenced(t *testing.T) {
 		t.Fatal("no answer after Fence")
 	}
 }
+
+// TestServerFencedObservesNoEarlierReset: a server started fenced with
+// the reset fence subscribes at Fence, so a reset received before it does
+// not disable the server (the node's NMT slave may not have received that
+// reset; package node fences once its slave runs). A reset after the
+// Fence does.
+func TestServerFencedObservesNoEarlierReset(t *testing.T) {
+	a, b := testbus.Pair(t)
+	s := startServer(t, b, testDict(t), WithFenced(), WithResetFence(testNode))
+	p := newPeer(t, a, canopen.NewCOBID(0x585), canopen.NewCOBID(0x605))
+	reset := func() {
+		t.Helper()
+		f, err := canbus.NewStandard(0, []byte{byte(canopen.NMTResetCommunication), 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Send(ctxT(t), &f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset()
+	p.send(muxFrame(0x40, 0x1000, 0, 0))
+	if f, ok := p.tryRecv(100 * time.Millisecond); ok {
+		t.Fatalf("answered before Fence: %v", f)
+	}
+	s.Fence()
+	p.send(muxFrame(0x40, 0x1000, 0, 0))
+	if _, ok := p.tryRecv(time.Second); !ok || !s.Enabled() {
+		t.Fatal("a reset before Fence disabled the server")
+	}
+	reset()
+	p.send(muxFrame(0x40, 0x1000, 0, 0))
+	if f, ok := p.tryRecv(100 * time.Millisecond); ok {
+		t.Fatalf("answered after a reset: %v", f)
+	}
+	if s.Enabled() {
+		t.Fatal("enabled after a reset")
+	}
+}
+
+// TestServerFencedClose: a server started fenced and closed before Fence
+// runs no goroutine; Close returns, and a Fence after it does not start
+// the server.
+func TestServerFencedClose(t *testing.T) {
+	a, b := testbus.Pair(t)
+	s := startServer(t, b, testDict(t), WithFenced())
+	p := newPeer(t, a, canopen.NewCOBID(0x585), canopen.NewCOBID(0x605))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.Fence()
+	p.send(muxFrame(0x40, 0x1000, 0, 0))
+	if f, ok := p.tryRecv(100 * time.Millisecond); ok {
+		t.Fatalf("answered after Close: %v", f)
+	}
+}
+
+// TestServerFenceClosedBus: a server started fenced on a bus closed
+// before Fence cannot subscribe: Fence logs it and the server answers
+// nothing; Close returns.
+func TestServerFenceClosedBus(t *testing.T) {
+	_, b := testbus.Pair(t)
+	s := startServer(t, b, testDict(t), WithFenced())
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.Fence()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestServerStartClosedBus: Start fails when the server cannot subscribe
+// (the bus is closed), and a later Close returns.
+func TestServerStartClosedBus(t *testing.T) {
+	_, b := testbus.Pair(t)
+	s, err := NewServer(b, testDict(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err == nil {
+		t.Fatal("Start on a closed bus succeeded")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
