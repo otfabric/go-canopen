@@ -175,6 +175,18 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   a request into another valid one, and a corrupted initiate can disable
   the CRC for that transfer (`sdo` package documentation, "Error
   detection").
+- **Block transfers without size and CRC rely on sequence numbers
+  alone.** CiA 301 lets a block transfer indicate no size and use no CRC.
+  Its acknowledgement carries no block number, so a receiver that got
+  nothing of a block cannot tell a lost acknowledgement from a block
+  lost whole. go-canopen repeats the acknowledgement only when the
+  indicated size or the CRC would catch a skipped block; a transfer with
+  neither ends in a timeout instead (`sdo` package documentation). Even
+  so, a lost acknowledgement together with a segment of the previous
+  block that the bus repeats out of order can repeat a block undetected.
+  go-canopen's client and server always indicate the size and offer the
+  CRC; against a peer that does neither, a device that must not store
+  wrong data needs an application check.
 - **A failed download can still be applied later on a reordering bus.**
   SDO and USDO servers act on each request when it arrives. When the bus
   holds back the last request of a download (an expedited download, the

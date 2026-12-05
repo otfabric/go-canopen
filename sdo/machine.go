@@ -74,6 +74,12 @@ type machine struct {
 	final      bool  // upload: the block holds the last segment
 	lastLen    int   // upload: data bytes in the last segment
 	last       frame // last message sent, repeated by reack
+	// heard reports a download segment out of sequence since the last
+	// acknowledgement: the client is sending a block, so it has that
+	// acknowledgement. A repetition of the last segment taken (a frame
+	// received twice) is no such evidence.
+	heard   bool
+	lastSeg frame // the last segment taken
 }
 
 // active reports whether a transfer is in progress.
@@ -90,6 +96,7 @@ func (m *machine) reset() {
 	m.id, m.op, m.xfer = 0, 0, 0
 	m.buf = nil
 	m.toggle, m.seq, m.pos, m.blockStart, m.size, m.sized = 0, 0, 0, 0, 0, false
+	m.heard, m.lastSeg = false, frame{}
 }
 
 func (m *machine) send(f frame) {
@@ -145,18 +152,32 @@ func (m *machine) timeout() {
 
 // reack repeats the acknowledgement of a block receiver: the segments
 // received in sequence so far in this block (the sender resumes after
-// them), or, when none arrived, the last message sent (the previous
-// acknowledgement or the initiate response, which may have been lost).
+// them; none when the block's first segment was lost but later ones
+// arrived), or, when nothing of the block arrived, the last message sent
+// (the previous acknowledgement or the initiate response, which may have
+// been lost).
+//
+// When nothing arrived, the client may instead have lost the whole block
+// after receiving that acknowledgement: repeating it then acknowledges a
+// block the server never received, and the client resumes after it.
+// The indicated size or the CRC turns that into an abort; a transfer
+// with neither is left to time out instead.
 func (m *machine) reack() {
 	if !m.receiving() {
 		return
 	}
-	m.st.reacks.Add(1)
-	if m.state == stBlockDownload && m.seq > 0 {
-		m.send(ackFrame(m.seq, m.blkSize))
-		m.seq = 0
-		return
+	if m.state == stBlockDownload {
+		if m.seq > 0 || m.heard {
+			m.st.reacks.Add(1)
+			m.send(ackFrame(m.seq, m.blkSize))
+			m.seq, m.heard = 0, false
+			return
+		}
+		if !m.sized && !m.crc && m.last[0]&blkMask == scsBlockDownload<<5|blkAck && m.last[1] > 0 {
+			return
+		}
 	}
+	m.st.reacks.Add(1)
 	_ = m.out(m.last) // a repetition: the bus's error changes nothing
 }
 
@@ -628,6 +649,7 @@ func (m *machine) blockSegment(f frame) bool {
 	seq, last := f[0]&0x7F, f[0]&0x80 != 0
 	if seq != m.seq+1 {
 		m.st.ignored.Add(1)
+		m.heard = m.heard || f != m.lastSeg
 		return false
 	}
 	need := len(m.buf) + segData
@@ -639,14 +661,14 @@ func (m *machine) blockSegment(f frame) bool {
 		return false
 	}
 	m.buf = append(m.buf, f[1:8]...)
-	m.seq = seq
+	m.seq, m.lastSeg = seq, f
 	switch {
 	case last:
 		m.send(ackFrame(seq, m.blkSize))
-		m.state = stBlockDownloadEnd
+		m.state, m.heard = stBlockDownloadEnd, false
 	case seq == m.blkSize:
 		m.send(ackFrame(seq, m.blkSize))
-		m.seq = 0
+		m.seq, m.heard = 0, false
 	}
 	return true
 }
