@@ -12,7 +12,6 @@ import (
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/nettest"
 	"github.com/otfabric/go-canopen/internal/testbus"
-	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/node"
 )
 
@@ -38,15 +37,12 @@ func TestNoSDOAnswerAfterResetCommand(t *testing.T) {
 	defer sub.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	// The reset holds Initialising long enough for the request sent right
-	// after the command to arrive during the reset: without it, a slow
-	// test goroutine can send it after the boot-up message, where an
-	// answer is correct.
-	startNode(t, ports[0], d, node.WithStateHandler(func(sc nmt.StateChange) {
-		if sc.To == canopen.StateInitialising {
-			time.Sleep(20 * time.Millisecond)
-		}
-	}))
+	// The state handler runs on a goroutine of its own and does not hold
+	// the reset: a request the test sends right after the command can
+	// arrive after the boot-up message, where an answer is correct. The
+	// request after the boot-up uploads another object (0x1001), so that
+	// its answer is told apart from a late answer to the first.
+	startNode(t, ports[0], d)
 	for {
 		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 		f, err := sub.Receive(rctx)
@@ -88,7 +84,7 @@ func TestNoSDOAnswerAfterResetCommand(t *testing.T) {
 			}
 		}
 		// After the boot-up the node answers.
-		send(0x605, 0x40, 0x00, 0x10, 0x00, 0, 0, 0, 0)
+		send(0x605, 0x40, 0x01, 0x10, 0x00, 0, 0, 0, 0)
 		for answered := false; !answered; {
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			f, err := sub.Receive(rctx)
@@ -96,7 +92,7 @@ func TestNoSDOAnswerAfterResetCommand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("round %d: no SDO response after the boot-up: %v", i, err)
 			}
-			answered = f.ID == 0x585
+			answered = f.ID == 0x585 && f.Len == 8 && f.Data[1] == 0x01 && f.Data[2] == 0x10 && f.Data[3] == 0x00
 		}
 	}
 }

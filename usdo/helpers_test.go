@@ -141,30 +141,30 @@ func (r *raw) send(node canopen.NodeID, m Message) {
 // recv returns the next response, failing after d.
 func (r *raw) recv(d time.Duration) (canopen.NodeID, Message) {
 	r.t.Helper()
-	select {
-	case f := <-r.sub.Frames():
-		from, ok := sender(&f, canopen.FuncSDOTx)
-		if !ok || !f.IsFD() {
-			r.t.Fatalf("unexpected frame %v", f)
-		}
-		m, err := Decode(f.Payload())
-		if err != nil {
-			r.t.Fatalf("decode %v: %v", f, err)
-		}
-		return from, m
-	case <-time.After(d):
-		r.t.Fatal("no response")
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	f, err := r.sub.Receive(ctx)
+	if err != nil {
+		r.t.Fatal("no response:", err)
 	}
-	return 0, Message{}
+	from, ok := sender(&f, canopen.FuncSDOTx)
+	if !ok || !f.IsFD() {
+		r.t.Fatalf("unexpected frame %v", f)
+	}
+	m, err := Decode(f.Payload())
+	if err != nil {
+		r.t.Fatalf("decode %v: %v", f, err)
+	}
+	return from, m
 }
 
 // none checks that no response comes within d.
 func (r *raw) none(d time.Duration) {
 	r.t.Helper()
-	select {
-	case f := <-r.sub.Frames():
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	if f, err := r.sub.Receive(ctx); err == nil {
 		r.t.Fatalf("unexpected response %v", f)
-	case <-time.After(d):
 	}
 }
 

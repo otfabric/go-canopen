@@ -465,13 +465,16 @@ func (c *Consumer) run(ctx context.Context, sub *canbus.Subscription, cob canope
 			}
 			_ = sub.Close()
 			sub, cob = nsub, ncob
-		case f := <-sub.Frames():
-			if e, ok := c.receive(&f); ok {
-				switch {
-				case c.q != nil:
-					c.q.Push(e)
-				case c.cfg.handler != nil: // the library's (a node's): it queues
-					c.cfg.handler(e)
+		case <-sub.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			if f, ok := sub.TryReceive(); ok {
+				if e, ok := c.receive(&f); ok {
+					switch {
+					case c.q != nil:
+						c.q.Push(e)
+					case c.cfg.handler != nil: // the library's (a node's): it queues
+						c.cfg.handler(e)
+					}
 				}
 			}
 		}

@@ -234,7 +234,11 @@ func (p *hpeer) run() {
 			return
 		case <-p.sub.Done():
 			return
-		case f := <-p.sub.Frames():
+		case <-p.sub.Ready():
+			f, ok := p.sub.TryReceive()
+			if !ok {
+				break
+			}
 			s := p.script.Load()
 			if s == nil {
 				continue
@@ -544,11 +548,15 @@ func (c *rawClient) send(t *testing.T, fs ...canbus.Frame) {
 func (c *rawClient) recv(wait time.Duration) (canbus.Frame, bool) {
 	t := time.NewTimer(wait)
 	defer t.Stop()
-	select {
-	case f := <-c.sub.Frames():
-		return f, true
-	case <-t.C:
-		return canbus.Frame{}, false
+	for {
+		select {
+		case <-c.sub.Ready():
+			if f, ok := c.sub.TryReceive(); ok {
+				return f, true
+			}
+		case <-t.C:
+			return canbus.Frame{}, false
+		}
 	}
 }
 

@@ -368,8 +368,11 @@ func (c *HeartbeatConsumer) run(ctx context.Context, sub *canbus.Subscription) {
 			c.emit(c.checkTimeouts(time.Now()))
 		case <-sub.Done():
 			return
-		case f := <-sub.Frames():
-			c.emit(c.receive(&f, received(&f, time.Now())))
+		case <-sub.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			if f, ok := sub.TryReceive(); ok {
+				c.emit(c.receive(&f, received(&f, time.Now())))
+			}
 		}
 	}
 }

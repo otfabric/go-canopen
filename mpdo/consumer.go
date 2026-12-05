@@ -276,17 +276,17 @@ func (c *Consumer) run() {
 		c.mu.Lock()
 		sub := c.sub
 		c.mu.Unlock()
-		var frames <-chan canbus.Frame
-		var done <-chan struct{}
+		var ready, done <-chan struct{}
 		if sub != nil {
-			frames, done = sub.Frames(), sub.Done()
+			ready, done = sub.Ready(), sub.Done()
 		}
 		select {
 		case <-c.ctx.Done():
 			return
 		case <-c.wake:
-		case f, ok := <-frames:
-			if ok {
+		case <-ready:
+			// One frame per wake-up: Ready has another while frames remain.
+			if f, ok := sub.TryReceive(); ok {
 				c.st.lost.Add(f.LostBefore)
 				c.receive(&f)
 			}

@@ -109,18 +109,17 @@ func TestStateBeforeBootUpSent(t *testing.T) {
 		}
 		time.Sleep(55 * time.Millisecond)
 		synctest.Wait()
-		if got := len(sub.Frames()); got != 0 {
+		if got := len(queued(sub)); got != 0 {
 			t.Errorf("%d error control frames before the boot-up message", got)
 		}
 		release()
 		time.Sleep(25 * time.Millisecond)
 		synctest.Wait()
-		got := len(sub.Frames())
-		if got < 3 {
+		fs := queued(sub)
+		if got := len(fs); got < 3 {
 			t.Errorf("%d error control frames after the release, want the boot-up message and two heartbeats", got)
 		}
-		for i := range got {
-			f := <-sub.Frames()
+		for i, f := range fs {
 			want := byte(canopen.StatePreOperational)
 			if i == 0 {
 				want = 0 // boot-up
@@ -133,4 +132,13 @@ func TestStateBeforeBootUpSent(t *testing.T) {
 			t.Errorf("Node.State %s after the boot-up, want pre-operational", st)
 		}
 	})
+}
+
+// queued takes the frames queued for sub.
+func queued(sub *canbus.Subscription) []canbus.Frame {
+	var fs []canbus.Frame
+	for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+		fs = append(fs, f)
+	}
+	return fs
 }

@@ -390,7 +390,10 @@ func TestBulkMissingFinal(t *testing.T) {
 	defer sub.Close()
 	go func() {
 		// play server 9: answer the bulk initiate, then nothing
-		f := <-sub.Frames()
+		f, err := sub.Receive(context.Background())
+		if err != nil {
+			return
+		}
 		m, _ := Decode(f.Payload())
 		out, _ := Frame(Message{Dest: 1, Cmd: CmdBulkInitOK, Session: m.Session, Index: m.Index, SubIndex: m.SubIndex}, 9, true, false)
 		_ = p[0].Send(context.Background(), &out)
@@ -663,7 +666,11 @@ func TestClientProtocolErrors(t *testing.T) {
 			}
 			defer sub.Close()
 			go func() {
-				for f := range sub.Frames() {
+				for {
+					f, err := sub.Receive(context.Background())
+					if err != nil {
+						return
+					}
 					q, err := Decode(f.Payload())
 					if err != nil || q.Cmd == CmdAbort {
 						continue

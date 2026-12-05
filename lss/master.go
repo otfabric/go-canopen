@@ -358,12 +358,10 @@ func (s *session) send(fs ...canbus.Frame) error {
 // to earlier requests).
 func (s *session) drain() {
 	for {
-		select {
-		case <-s.sub.Frames():
-			s.m.count(func(st *MasterStats) { st.Unexpected++ })
-		default:
+		if _, ok := s.sub.TryReceive(); !ok {
 			return
 		}
+		s.m.count(func(st *MasterStats) { st.Unexpected++ })
 	}
 }
 
@@ -391,22 +389,25 @@ func (s *session) listenAt(window time.Duration, want Command, settle time.Durat
 			return out, first, canopen.ErrClosed
 		case <-t.C:
 			return out, first, nil
-		case f := <-s.sub.Frames():
-			if !matchResponse(&f, want) {
-				s.m.count(func(st *MasterStats) { st.Unexpected++ })
-				continue
-			}
-			s.m.count(func(st *MasterStats) { st.Responses++ })
-			out = append(out, f)
-			if len(out) > 1 {
-				continue
-			}
-			first = time.Now()
-			if settle <= 0 {
-				return out, first, nil
-			}
-			if until := first.Add(settle); until.Before(end) {
-				t.Reset(time.Until(until)) // Go 1.23 timers: no stale expiry after Reset
+		case <-s.sub.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			if f, ok := s.sub.TryReceive(); ok {
+				if !matchResponse(&f, want) {
+					s.m.count(func(st *MasterStats) { st.Unexpected++ })
+					continue
+				}
+				s.m.count(func(st *MasterStats) { st.Responses++ })
+				out = append(out, f)
+				if len(out) > 1 {
+					continue
+				}
+				first = time.Now()
+				if settle <= 0 {
+					return out, first, nil
+				}
+				if until := first.Add(settle); until.Before(end) {
+					t.Reset(time.Until(until)) // Go 1.23 timers: no stale expiry after Reset
+				}
 			}
 		}
 	}

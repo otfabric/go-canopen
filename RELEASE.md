@@ -5,6 +5,106 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.11.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.10.1
+
+### Summary
+
+Built on go-canbus v0.14.0 (was v0.12.0), through v0.13.0. go-canbus
+v0.14.0 deprecates `Subscription.Frames()`; the services that read their
+subscription with it now read it with `Subscription.Ready()` and
+`TryReceive()`, and announce a loss on the frame that follows it. No
+exported identifier is added, removed or changed. A minor release: the
+loss counts some events carry move to another event, and an application
+gets go-canbus v0.14.0's changes on its own subscriptions.
+
+### Breaking
+
+- Loss attribution of the RPDO, the PDO listener and the MPDO consumer.
+  Before (v0.10.1): they read their `DropOldest` subscription through
+  `Frames()`, where go-canbus announced the frames a full queue
+  discarded on the next frame queued after them, which could be a later
+  frame than the one that follows them: an RPDO's
+  `ReceiveEvent.LostBefore` could count a loss one PDO late. Now: they
+  read with `Ready` and `TryReceive`, and the loss is counted on the
+  frame directly after it. `RPDOStats.Dropped`, `pdo.ListenerStats.Lost`
+  and `mpdo.ConsumerStats.Lost` count the same totals. Who notices: an
+  application that relates an RPDO event's `LostBefore` to a particular
+  PDO.
+- The EMCY consumer's `Event.LostBefore` now counts the emergency
+  messages lost on the event directly after the gap, as documented
+  (go-canbus v0.13.0: the receive methods announce a `DropOldest` loss
+  on the frame that follows it); `ConsumerStats.Dropped` counts as
+  before. Who notices: an application that relates `LostBefore` to a
+  particular emergency message.
+- go-canbus v0.14.0 is required. An application builds the
+  `canbus.Bus` it passes to go-canopen, so its own subscriptions get
+  go-canbus v0.13.0's and v0.14.0's changes (their release notes,
+  `### Breaking`); in particular, once a subscription's deprecated
+  `Frames()` is called, a full `DropOldest` queue is discarded whole.
+  Who notices: an application that reads its own subscriptions with
+  `Frames()` (`staticcheck` reports it, SA1019); docs/upgrading.md has
+  the change.
+
+### Changed
+
+- go-canbus v0.12.0 → v0.14.0. go-canbus v0.13.0's seven and v0.14.0's
+  eight `### Breaking` entries, for go-canopen:
+  - Panics in application code that go-canbus runs (a `Transport`'s
+    `Receive`, `ReceiveAny`, `Drops` or `Close`, an slcan device, the
+    bus transport's `Send` of an isotp flow control) are recovered;
+    after a panic of the transport on the reader `Bus.State()` is
+    `StateDown`. go-canopen takes the bus from the application
+    (`canopen.Bus`: `Send` and `Subscribe`), implements no transport,
+    opens no device and does not use `isotp`: its services see their
+    subscriptions end, as after any end of the bus.
+  - `WithCloseTimeout` refuses more than `MaxCloseTimeout`; slcan's
+    `Close` bounds the device's `SetWriteDeadline`; `Close` of a bus,
+    an `isotp.Conn` and an `slcan.Conn` gives each step after the first
+    a grace of 50 ms; `Stats.AbandonedTotal` is added. go-canopen closes
+    none of them and reads neither counter; it closes its
+    subscriptions, whose `Close` is unchanged.
+  - The two `isotp` reception entries of v0.13.0: go-canopen does not
+    use `isotp`.
+  - The receive methods announce a `DropOldest` loss on the frame that
+    follows it (v0.13.0), and `Frames()` is deprecated (v0.14.0): see
+    Breaking. The RPDO and TPDO services, the PDO listener, the MPDO,
+    SYNC, TIME and heartbeat consumers, node guarding (master and
+    responder), the master's error-control monitor, the USDO server and
+    the LSS master and slave read with `Ready` and `TryReceive`, one
+    frame per value from `Ready` (go-canbus gives it another while
+    frames remain), so their timers, wake-ups and `Close` are still seen
+    between frames. A value with nothing queued is a wake-up
+    without a frame. The USDO server and the LSS master and slave use
+    `DropNewest`, unchanged. The NMT slave reads its `DropOldest`
+    subscription with `Receive` and does not use `LostBefore`.
+- go-canbus v0.14.0's fixes: `Receive` returns a frame queued just
+  before the subscription ended instead of the end error (the EMCY
+  consumer and the NMT slave handle such a last frame). The `WithXL`
+  loss attribution does not concern go-canopen, which subscribes
+  without `WithXL`.
+- ARCHITECTURE.md says how the service goroutines read their
+  subscriptions.
+
+### Tests
+
+- The tests that read a subscription through `Frames()` read it with
+  `Receive` (with a context deadline where they waited with a timer) or
+  with `Ready` and `TryReceive`.
+- `node`'s `TestNoSDOAnswerAfterResetCommand` tells the answer to its
+  request after the boot-up message (now an upload of 0x1001) apart from
+  a late answer to the request it sends right after the reset command.
+  That request can arrive after the boot-up message, where an answer is
+  correct: the state handler that was meant to hold the reset runs on a
+  goroutine of its own since v0.10.0. The test took the late answer for
+  the answer to its second request and then saw that answer in the next
+  round, before the boot-up message (CI, 2 of 2 runs at one head; about
+  1 in 500 locally, also on v0.10.1).
+
+---
+
 ## v0.10.1
 
 **Date:** 2026-12-05

@@ -189,9 +189,12 @@ func (s *Slave) Start() error {
 					return
 				case <-sub.Done():
 					return
-				case f := <-sub.Frames():
-					if r, ok := s.handle(&f); ok {
-						s.send(ctx, &r)
+				case <-sub.Ready():
+					// One frame per wake-up: Ready has another while frames remain.
+					if f, ok := sub.TryReceive(); ok {
+						if r, ok := s.handle(&f); ok {
+							s.send(ctx, &r)
+						}
 					}
 				}
 			}

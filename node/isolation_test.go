@@ -93,16 +93,14 @@ func TestReceivedSyncWhileHookBlocks(t *testing.T) {
 		_ = buses[1].Send(context.Background(), &syncF)
 		<-g.entered
 		synctest.Wait()
-		for len(sub.Frames()) > 0 {
-			<-sub.Frames()
-		}
+		queued(sub) // the frames before the hook blocked
 		for range 10 {
 			time.Sleep(10 * time.Millisecond)
 			_ = buses[1].Send(context.Background(), &syncF)
 		}
 		time.Sleep(10 * time.Millisecond)
 		synctest.Wait()
-		if got := len(sub.Frames()); got != 10 {
+		if got := len(queued(sub)); got != 10 {
 			t.Errorf("%d TPDO2 for 10 received SYNCs while TPDO1's read hook blocks, want 10", got)
 		}
 		close(g.release)

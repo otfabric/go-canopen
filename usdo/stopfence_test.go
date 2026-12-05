@@ -55,12 +55,10 @@ func TestServerStopFence(t *testing.T) {
 	upload := func() bool {
 		t.Helper()
 		r.send(1, Message{Dest: 5, Cmd: CmdUpload, Session: 1, Index: idxU8})
-		select {
-		case <-r.sub.Frames():
-			return true
-		case <-time.After(100 * time.Millisecond):
-			return false
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := r.sub.Receive(ctx)
+		return err == nil
 	}
 	nmtFrame(t, p[1], true, byte(canopen.NMTStop), 6) // another node
 	nmtFrame(t, p[1], true, byte(canopen.NMTStart), 5)

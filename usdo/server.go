@@ -445,9 +445,12 @@ func (s *Server) run(ctx context.Context, sub *canbus.Subscription) {
 			s.cfg.log.Error("usdo server: subscription ended", "error", sub.Err())
 			return
 		case <-timer.C:
-		case f := <-sub.Frames():
-			for _, r := range s.handle(&f) {
-				s.send(ctx, r)
+		case <-sub.Ready():
+			// One frame per wake-up: Ready has another while frames remain.
+			if f, ok := sub.TryReceive(); ok {
+				for _, r := range s.handle(&f) {
+					s.send(ctx, r)
+				}
 			}
 		case j := <-s.results:
 			for _, r := range s.finish(j) {
