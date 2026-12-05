@@ -3,6 +3,7 @@
 package usdo
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -47,6 +48,47 @@ func TestServerAccessesBoundedBySessions(t *testing.T) {
 		}
 		if _, err := c2.Upload(context.Background(), 5, idxU8, 0); err != nil {
 			t.Errorf("access after the first returned: %v", err)
+		}
+		if s.Stats().Busy != 1 {
+			t.Errorf("busy %d, want 1", s.Stats().Busy)
+		}
+	})
+}
+
+// TestServerSegmentedDownloadBoundedBySessions: the limit holds for a
+// segmented download too. Its last segment, whose write runs the
+// application's hook, is refused with AbortBusy while another access
+// runs, and the object keeps its value.
+func TestServerSegmentedDownloadBoundedBySessions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := fdPorts(t, 3)
+		s, d := startServer(t, p[0], 5, WithMaxSessions(1))
+		c1 := startClient(t, p[1], 1, WithTimeout(time.Hour))
+		c2 := startClient(t, p[2], 2, WithTimeout(time.Hour))
+		entered, release := make(chan struct{}), make(chan struct{})
+		d.OnRead(idxU8, 0, func(_ *od.Variable, stored []byte) ([]byte, error) {
+			close(entered)
+			<-release
+			return stored, nil
+		})
+		written := 0
+		d.OnWrite(idxDomain, 0, func(*od.Variable, []byte) error { written++; return nil })
+		before, _ := d.Get(idxDomain, 0)
+		done := make(chan error, 1)
+		go func() { _, err := c1.Upload(context.Background(), 5, idxU8, 0); done <- err }()
+		<-entered
+		data := bytes.Repeat([]byte{0xA5}, 200)
+		err := c2.Download(context.Background(), 5, idxDomain, 0, data)
+		var ae *AbortError
+		if !errors.As(err, &ae) || ae.Code != AbortBusy {
+			t.Errorf("segmented download while an access runs: %v, want AbortBusy", err)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Errorf("first access: %v", err)
+		}
+		if after, _ := d.Get(idxDomain, 0); written != 0 || !bytes.Equal(after, before) {
+			t.Errorf("refused download wrote: hook %d, value %x", written, after)
 		}
 		if s.Stats().Busy != 1 {
 			t.Errorf("busy %d, want 1", s.Stats().Busy)

@@ -280,14 +280,17 @@ func (n *Node) build(id canopen.NodeID) error {
 		}
 	}
 	if n.has(od.IndexConsumerHeartbeat) && !n.cfg.noHBCons {
-		if n.hbCons, err = nmt.NewHeartbeatConsumer(n.bus, append(nopts, nmt.WithHeartbeatHandler(callback.Lib(n.onHeartbeat)))...); err != nil {
-			return err
-		}
+		// The consumer refuses only the slave's options (an Authorizer, a
+		// command handler) and a dictionary without 0x1016; the node
+		// passes neither, so its error, if any, is returned with the
+		// guard responder's below.
+		n.hbCons, err = nmt.NewHeartbeatConsumer(n.bus, append(nopts, nmt.WithHeartbeatHandler(callback.Lib(n.onHeartbeat)))...)
 	}
-	if n.has(od.IndexGuardTime, od.IndexLifeTimeFactor) && !n.cfg.fd {
-		if n.guard, err = nmt.NewGuardResponder(n.bus, id, n.slave.State, nmt.WithLogger(lg), nmt.WithDictionary(n.d), nmt.WithGuardHandler(callback.Lib(n.onGuard))); err != nil {
-			return err
-		}
+	if err == nil && n.has(od.IndexGuardTime, od.IndexLifeTimeFactor) && !n.cfg.fd {
+		n.guard, err = nmt.NewGuardResponder(n.bus, id, n.slave.State, nmt.WithLogger(lg), nmt.WithDictionary(n.d), nmt.WithGuardHandler(callback.Lib(n.onGuard)))
+	}
+	if err != nil {
+		return err
 	}
 	sopts := []syncobj.Option{syncobj.WithLogger(lg), syncobj.WithDictionary(n.d)}
 	if n.cfg.fd {

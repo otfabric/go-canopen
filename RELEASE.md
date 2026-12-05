@@ -186,6 +186,11 @@ transition handler, or relies on `Close` waiting for a handler.
   `Close...Abandons...` and `Close...Bounds...` tests; `TestLogger` and
   `TestLoggerGoexit` (`internal/callback`) by `TestLoggerDelivers`,
   `TestLoggerIsolation`, `TestLoggerOwnership`, `TestLoggerFailures`.
+- `node` `TestNewRefusesMalformedServiceObjects` (a guard time or COB-ID
+  TIME object without sub-index 00h: `New` fails and leaves no
+  goroutine); `usdo` `TestServerSegmentedDownloadBoundedBySessions` (the
+  last segment of a download is refused with `AbortBusy` while
+  `WithMaxSessions` accesses run).
 - Deterministic timing. The `lss` Fastscan and AssignAll tests listened
   on the wall clock, where silence is the "no" answer: on a loaded host a
   virtual bus slave answered after the window, so a device was missed or
