@@ -158,6 +158,12 @@ func WithCOBIDs(clientToServer, serverToClient canopen.COBID) Option {
 // server, which it replaces at every reset, together with
 // [Server.Fence] at the boot-up message.
 //
+// The server must observe only NMT commands the node's NMT slave
+// executes too: a reset the server observes and the slave misses
+// disables the server, and no reset follows to replace it. Package node
+// starts the server fenced ([WithFenced]) and fences it once its NMT slave
+// receives the commands, so the server subscribes after the slave.
+//
 // A stop command for node (or all nodes) disables the server the same
 // way, in the order the frames arrived, until [Server.SetEnabled](true):
 // a request received after it is not answered, however late the state
@@ -172,7 +178,10 @@ func WithResetFence(node canopen.NodeID) ServerOption {
 }
 
 // WithFenced starts the server fenced: it ignores every request until
-// [Server.Fence], and then the requests received before the Fence. Package
+// [Server.Fence], and then the requests received before the Fence. It
+// subscribes to the requests (and with [WithResetFence] to the NMT
+// commands) only at the Fence, so it observes no command received
+// before it either. Package
 // node starts its SDO server so at Start and at every reset and fences
 // it just before the boot-up message: the node is Initialising until
 // then, and a request received meanwhile is not answered, however late
