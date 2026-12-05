@@ -3,6 +3,43 @@
 Notes for the releases whose behaviour changes need action from the
 application. RELEASE.md lists every change.
 
+## To v0.11.0
+
+No exported identifier is removed or changed. go-canopen v0.11.0 moved to
+go-canbus v0.14.0, which the application's own code gets too: it builds
+the `canbus.Bus` that go-canopen uses.
+
+### Subscriptions read with `Frames()`
+
+go-canbus v0.14.0 deprecates `Subscription.Frames()`. Once it is called,
+a full `DropOldest` queue is discarded whole, and the next frame read
+announces every frame discarded. An application that reads its own
+subscriptions with `Frames()` reads them with `Ready()` and
+`TryReceive()` instead (go-canbus RELEASE.md, v0.14.0, Migration):
+
+```go
+for {
+	select {
+	case <-sub.Ready():
+		for f, ok := sub.TryReceive(); ok; f, ok = sub.TryReceive() {
+			handle(f)
+		}
+	case <-sub.Done():
+		return sub.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+```
+
+### Loss counts on events
+
+An RPDO's `ReceiveEvent.LostBefore` and an EMCY consumer's
+`Event.LostBefore` count the frames lost on the event directly after the
+gap; before, a loss could be counted one event later. The totals
+(`RPDOStats.Dropped`, `emcy.ConsumerStats.Dropped`,
+`pdo.ListenerStats.Lost`, `mpdo.ConsumerStats.Lost`) are unchanged.
+
 ## To v0.10.0
 
 No exported identifier is removed or changed (gorelease against v0.9.0
