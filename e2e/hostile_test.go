@@ -55,8 +55,9 @@ const (
 
 // hnet is one virtual network of a hostile case.
 type hnet struct {
-	vb *virtual.Bus
-	fd bool
+	vb   *virtual.Bus
+	fd   bool
+	mbus *canbus.Bus // the victim master's
 }
 
 func newHNet(t *testing.T, fd bool) *hnet {
@@ -96,6 +97,29 @@ func (h *hnet) raw(t *testing.T, fs ...canbus.Frame) {
 	}
 }
 
+// rawPassed injects fs and waits until the victim master's bus has
+// delivered them: a subscription made later receives none of them.
+func (h *hnet) rawPassed(t *testing.T, fs ...canbus.Frame) {
+	t.Helper()
+	sub, err := h.mbus.Subscribe(canbus.WithQueueSize(len(fs) + 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	h.raw(t, fs...)
+	ctx, cancel := context.WithTimeout(context.Background(), hCtx)
+	defer cancel()
+	for k := 0; k < len(fs); {
+		f, err := sub.Receive(ctx)
+		if err != nil {
+			t.Fatalf("%d of %d injected frames delivered: %v", k, len(fs), err)
+		}
+		if f.ID == fs[k].ID && f.Len == fs[k].Len && f.Data == fs[k].Data {
+			k++
+		}
+	}
+}
+
 // victimNode starts the real node hVictim on its own port.
 func (h *hnet) victimNode(t *testing.T, opts ...node.Option) *node.Node {
 	t.Helper()
@@ -131,7 +155,8 @@ func (h *hnet) victimMaster(t *testing.T, opts ...master.Option) *master.Master 
 		base = append(base, master.WithFD(false),
 			master.WithUSDOClient(hUSDOCli, usdo.WithTimeout(80*time.Millisecond), usdo.WithMaxSize(hMaxSDO)))
 	}
-	m, err := master.New(h.port(t), append(base, opts...)...)
+	h.mbus = h.port(t)
+	m, err := master.New(h.mbus, append(base, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,10 +532,13 @@ func TestHostileSDOUnsolicited(t *testing.T) {
 	if _, err := m.SDO(hVictim); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 300 {
-		h.raw(t, sdoFrame(tx, byte(i), nettest.IdxParam, 0, 0xDEADBEEF))
+	// Unsolicited responses, some well-formed for the object read below:
+	// they have passed the master's bus before its request.
+	fs := make([]canbus.Frame, 300)
+	for i := range fs {
+		fs[i] = sdoFrame(tx, byte(i), nettest.IdxParam, 0, 0xDEADBEEF)
 	}
-	time.Sleep(20 * time.Millisecond)
+	h.rawPassed(t, fs...)
 	h.stillServes(t, m)
 }
 
