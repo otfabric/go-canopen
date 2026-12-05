@@ -93,6 +93,15 @@ gets go-canbus v0.14.0's changes on its own subscriptions.
 - The tests that read a subscription through `Frames()` read it with
   `Receive` (with a context deadline where they waited with a timer) or
   with `Ready` and `TryReceive`.
+- `node`'s `TestNoSDOAnswerAfterResetCommand` tells the answer to its
+  request after the boot-up message (now an upload of 0x1001) apart from
+  a late answer to the request it sends right after the reset command.
+  That request can arrive after the boot-up message, where an answer is
+  correct: the state handler that was meant to hold the reset runs on a
+  goroutine of its own since v0.10.0. The test took the late answer for
+  the answer to its second request and then saw that answer in the next
+  round, before the boot-up message (CI, 2 of 2 runs at one head; about
+  1 in 500 locally, also on v0.10.1).
 
 ---
 
