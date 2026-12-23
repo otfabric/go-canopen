@@ -114,6 +114,14 @@ changes, listed under Breaking. No option restores the behaviour before.
   `EventsDropped`; `nmt.SlaveStats` and `node.Stats`
   `CommandEventsDropped`.
 
+### Changed
+
+- Built on go-canbus v0.15.0 (was v0.14.0) (go-canbus RELEASE.md, v0.14.1
+  and v0.15.0). go-canbus reports losses, failures and state changes on a
+  queue of their own. This library uses none of those callbacks. Who
+  notices: an application that gives its bus a `canbus.Metrics` whose
+  callbacks share data without a lock.
+
 ### Fixed
 
 - SECURITY.md described the USDO decision as holding every session, the
