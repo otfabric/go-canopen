@@ -205,7 +205,8 @@ func TestFDPadding(t *testing.T) {
 	before := rp.Stats().Received
 	send(16, true)
 	send(8, false)
-	eventually(t, "received", func() bool { return rp.Stats().Received == before+2 })
+	// Received counts a frame before its length is judged.
+	eventually(t, "received", func() bool { st := rp.Stats(); return st.Received == before+2 && st.Long+st.Short == 2 })
 	if st := rp.Stats(); st.Long != 1 || st.Short != 1 {
 		t.Errorf("%+v", st)
 	}

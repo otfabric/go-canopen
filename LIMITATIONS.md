@@ -321,15 +321,18 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   (PDO) or by time 0 (EMCY), or skips that message (TIME), and is not
   called again until it returned.
 - **A hook is not undone.** A USDO transfer that ends while its access
-  runs (the client aborts it or reuses the session, the server is
-  disabled or stopped) writes nothing to the dictionary, but a write hook
+  runs (the client aborts it or reuses the session, the server aborts
+  it, or is disabled or stopped), and an SDO transfer whose server is
+  disabled or stopped, writes nothing to the dictionary, but a write hook
   that already ran, or still runs, has had its own effects. The SDO server
   handles one message at a time: an abort that arrives while a decision or
   hook runs is handled after it.
 - **Services from an `lss.AssignHandler` wait.** The handler of
   `lss.Master.AssignAll` runs while the run goes on, and the services it
   calls wait until the run ended (since v0.12.0; before, they were part of
-  it and the run waited for them).
+  it and the run waited for them). A master runs the handler of one
+  `AssignAll` at a time; the assignments of another call meanwhile are
+  returned and counted, not handed to its handler.
 - **Callbacks that do not return normally** are stopped and logged
   (`callback did not return normally`, OBSERVABILITY.md) where the
   library calls them on its own goroutines, and in the handler calls of

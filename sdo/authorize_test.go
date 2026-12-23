@@ -482,7 +482,7 @@ func TestUnsetPathAllocations(t *testing.T) {
 	d := testDict(t)
 	m, r := newMachine(d, 1<<16, 16)
 	log := slog.New(slog.DiscardHandler)
-	m.guarded(context.Background(), log, new(callback.Slot))
+	m.guarded(context.Background(), log, new(callback.Slot), new(callback.Term))
 	up := muxFrame(ccsInitiateUpload<<5, idxU8, 0, 0)
 	down := muxFrame(ccsInitiateDownload<<5|3<<2|3, idxU8, 0, 5)
 	r.out = make([]frame, 0, 4)

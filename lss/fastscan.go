@@ -467,7 +467,7 @@ type assignConfig struct {
 	max     int
 	avoid   map[canopen.NodeID]bool
 	handler func(Assignment)
-	q       *deliver.Queue[Assignment] // for handler, nil without one
+	run     *assignRun // for handler: nil without one, or while another's runs
 }
 
 // AssignStore makes every device store its new node-ID (store
@@ -499,7 +499,13 @@ func AssignAvoid(ids ...canopen.NodeID) AssignOption {
 // (MasterStats.HandlerAbandoned), and the assignments it did not get are
 // counted (MasterStats.EventsDropped); AssignAll returns all of them in
 // any case. Inside a [Master.Configure] function, which holds the master,
-// AssignAll does not wait for h. A handler that does not return normally
+// AssignAll does not wait for h, which gets the assignments meanwhile;
+// [Master.Close] then waits for it, at most one second, and counts as
+// AssignAll does.
+//
+// A master runs the handler of one AssignAll at a time: while one is still
+// running, or has assignments waiting, from another call, h is not called,
+// and the assignments are counted in MasterStats.EventsDropped. A handler that does not return normally
 // is logged, and the run goes on.
 func AssignHandler(h func(Assignment)) AssignOption { return func(c *assignConfig) { c.handler = h } }
 
@@ -549,14 +555,37 @@ func (m *Master) AssignAll(ctx context.Context, first canopen.NodeID, opts ...As
 	c.fs.Max = 0
 	if h := c.handler; h != nil {
 		// Room for every node-ID: no assignment is dropped.
-		c.q = deliver.New("assign handler", int(canopen.MaxNodeID), m.cfg.log, func(as Assignment, _ uint64) { h(as) })
+		c.run = m.startAssign(h, m.inSequence(ctx))
 	}
-	nested := m.inSequence(ctx)
 	out, err := m.assignAll(ctx, first, &c)
-	if c.q != nil && !nested {
-		m.drain(ctx, c.q)
+	switch r := c.run; {
+	case r == nil:
+	case r.nested:
+		r.q.Finish()
+	default:
+		m.drain(ctx, r.q)
 	}
 	return out, err
+}
+
+// assignRun is the delivery of one AssignAll to its handler. The master
+// has one ([Master.assign]): the next starts when the handler of the last
+// got everything and returned.
+type assignRun struct {
+	q      *deliver.Queue[Assignment]
+	nested bool // in a Configure function: Close waits for it
+}
+
+// startAssign returns the run for h, nil while the last one is not over.
+func (m *Master) startAssign(h func(Assignment), nested bool) *assignRun {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state == 2 || m.assign != nil && !m.assign.q.Over() {
+		return nil
+	}
+	m.assign = &assignRun{nested: nested,
+		q: deliver.New("assign handler", int(canopen.MaxNodeID), m.cfg.log, func(as Assignment, _ uint64) { h(as) })}
+	return m.assign
 }
 
 // drain waits until the assign handler got every assignment, ctx ends or
@@ -566,7 +595,11 @@ func (m *Master) drain(ctx context.Context, q *deliver.Queue[Assignment]) {
 	defer cancel()
 	defer context.AfterFunc(m.closing.ctx, cancel)()
 	q.CloseCtx(ctx)
-	st := q.Stats()
+	m.countAssign(q.Stats())
+}
+
+// countAssign counts what the handler of a run did not get.
+func (m *Master) countAssign(st deliver.Stats) {
 	m.count(func(ms *MasterStats) {
 		ms.HandlerAbandoned += st.Abandoned
 		ms.EventsDropped += st.Discarded
@@ -656,8 +689,11 @@ func (m *Master) assigned(c *assignConfig, out []Assignment, done map[Address]bo
 	done[a] = true
 	m.count(func(st *MasterStats) { st.Assigned++ })
 	m.cfg.log.Info("lss node-ID assigned", "address", a.String(), "node", id)
-	if c.q != nil {
-		c.q.Push(as)
+	switch {
+	case c.run != nil:
+		c.run.q.Push(as)
+	case c.handler != nil:
+		m.count(func(st *MasterStats) { st.EventsDropped++ })
 	}
 	return append(out, as)
 }

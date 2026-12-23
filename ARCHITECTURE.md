@@ -151,7 +151,10 @@ Every long-running service follows one pattern:
   `WithMaxSessions` until its code returned, and ends with its transfer:
   `callback.Fate` abandons it when the client aborts, reuses the session,
   or the server is disabled, and the dictionary's commit checks that in
-  one step with the change (`callback.BeginCommit`). The error a callback
+  one step with the change (`callback.BeginCommit`). A server that is
+  disabled starts a new generation (`callback.Term` of the SDO server, the
+  USDO server's `gen`): transfers and requests of an earlier one have
+  ended, whether or not a message arrived meanwhile. The error a callback
   returns, and the value it panics with, are the application's code too:
   they are inspected and formatted on the callback's goroutine, and only
   codes and text leave it. That goroutine reports the service

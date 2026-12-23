@@ -47,6 +47,10 @@ type ServerStats struct {
 	// EventsDropped counts the events of [WithEvents] dropped because the
 	// handler's queue was full, or discarded by Close.
 	EventsDropped uint64 `json:"eventsDropped"`
+	// UploadEventsDropped counts, apart from EventsDropped, the events of
+	// ordinary uploads (allowed by the Authorizer, completed) dropped or
+	// discarded: they wait in 256 places of their own ([WithEvents]).
+	UploadEventsDropped uint64 `json:"uploadEventsDropped"`
 }
 
 type serverStats struct {
@@ -62,6 +66,7 @@ type serverStats struct {
 type job struct {
 	k   sessKey
 	x   transfer
+	gen uint64 // the server's generation the request was taken in
 	pre *prepared
 	// fate revokes the job when its transfer ends before it does; it is
 	// also what identifies the job in inflight.
@@ -125,6 +130,7 @@ const (
 
 type session struct {
 	id       uint64 // the transfer's Request.ID
+	gen      uint64 // the server's generation it was opened in
 	kind     int
 	index    uint16
 	sub      uint8
@@ -155,7 +161,8 @@ type session struct {
 // most [WithMaxSessions] such accesses run at once, those the server
 // stopped waiting for included, and one more is refused with [AbortBusy].
 // An access whose transfer ends first (the client aborts it or starts a
-// new one with the session, the server is disabled) writes nothing any
+// new one with the session, the server aborts the session for another
+// message of it, or is disabled) writes nothing any
 // more; what a hook did before cannot be undone. An access without application code runs on
 // the server's goroutine. A hook may call the server's methods and
 // [Server.Close] (see there). A hook that does not return normally is
@@ -174,8 +181,7 @@ type Server struct {
 	enMu      sync.Mutex // orders SetEnabled and a stop command (WithStopFence)
 	enabledAt time.Time  // the last SetEnabled(true), under enMu
 
-	active atomic.Int64
-	st     serverStats
+	st serverStats
 
 	// sessions are only used by the service goroutine (or a test calling
 	// handle).
@@ -184,11 +190,16 @@ type Server struct {
 	// cur is the transfer the message being handled belongs to (for the
 	// events of its aborts); only the service goroutine uses it.
 	cur transfer
+	// curGen is the generation that message was taken in; only the service
+	// goroutine uses it.
+	curGen uint64
 
 	// The accesses running on goroutines of their own (job): the latest
 	// one of each session (inflight, under jobMu, which SetEnabled takes
 	// too), how many run (slot), and their results.
 	jobMu    sync.Mutex
+	gen      uint64 // under jobMu: counts the times the server was disabled; an older transfer has ended
+	active   int    // under jobMu: sessions of gen
 	inflight map[sessKey]running
 	pre      *prepared // the result replay takes up (finish)
 	jobs     atomic.Int64
@@ -230,7 +241,7 @@ func NewServer(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Server, erro
 	s := &Server{bus: bus, d: d, cfg: cfg, sessions: map[sessKey]*session{}, now: time.Now,
 		inflight: map[sessKey]running{}, results: make(chan job, cfg.sessions)}
 	if h := cfg.events; h != nil {
-		s.evq = deliver.New("usdo event handler", eventQueue, cfg.log, func(ev Event, lost uint64) {
+		s.evq = deliver.NewLanes("usdo event handler", eventQueue, eventQueue, cfg.log, func(ev Event, lost uint64) {
 			ev.LostBefore = lost
 			h(ev)
 		})
@@ -261,7 +272,9 @@ func (s *Server) SetNodeID(id canopen.NodeID) error {
 // SetEnabled enables or disables the server (the node disables it while
 // NMT stopped). A disabled server ignores requests and drops its
 // transfers: once SetEnabled(false) returned, none of them writes the
-// dictionary, also one whose decision or hook still runs. With [WithStopFence], a stop command received before
+// dictionary or is answered, also one whose decision or hook still runs,
+// and also when the server is enabled again (its next message is refused
+// with [AbortSession]). With [WithStopFence], a stop command received before
 // SetEnabled(true) does not disable the server again, however late the
 // server gets to it.
 func (s *Server) SetEnabled(on bool) {
@@ -290,9 +303,12 @@ func (s *Server) revoke(k sessKey) (transfer, bool) {
 	return r.x, ok
 }
 
-// revokeAll ends every job in progress.
+// revokeAll starts a new generation: it ends every job in progress, and
+// every session and request of the generation before.
 func (s *Server) revokeAll() {
 	s.jobMu.Lock()
+	s.gen++
+	s.active = 0
 	fs := make([]*callback.Fate, 0, len(s.inflight))
 	for _, r := range s.inflight {
 		fs = append(fs, r.fate)
@@ -301,6 +317,45 @@ func (s *Server) revokeAll() {
 	s.jobMu.Unlock()
 	for _, f := range fs {
 		f.Revoke()
+	}
+}
+
+// generation returns the current generation.
+func (s *Server) generation() uint64 {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	return s.gen
+}
+
+// track makes fate the job in progress of session k, unless the server was
+// disabled since the message being handled was taken.
+func (s *Server) track(k sessKey, fate *callback.Fate) bool {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if s.gen != s.curGen {
+		return false
+	}
+	s.inflight[k] = running{fate, s.cur}
+	return true
+}
+
+// untrack ends track and reports whether the job was still in progress.
+func (s *Server) untrack(k sessKey, fate *callback.Fate) bool {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if s.inflight[k].fate != fate {
+		return false
+	}
+	delete(s.inflight, k)
+	return true
+}
+
+// dropStale drops the sessions opened before the server was last disabled.
+func (s *Server) dropStale(gen uint64) {
+	for k, ss := range s.sessions {
+		if ss.gen != gen {
+			s.drop(k)
+		}
 	}
 }
 
@@ -325,7 +380,11 @@ func (s *Server) stopped(at time.Time) bool {
 func (s *Server) Enabled() bool { return s.enabled.Load() }
 
 // Sessions returns the number of transfers in progress.
-func (s *Server) Sessions() int { return int(s.active.Load()) }
+func (s *Server) Sessions() int {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	return s.active
+}
 
 // Start resolves the node-ID ([WithNodeID] or the dictionary's),
 // subscribes to the client requests and starts serving. Once it returns
@@ -396,13 +455,11 @@ func (s *Server) offload(k sessKey, refuse func(AbortCode) []reply, dest Address
 		return refuse(AbortBusy), true
 	}
 	ctx, fate := callback.NewFate(s.lc.Context())
-	j := job{k: k, x: s.cur, pre: &prepared{}, replay: replay, fate: fate, slot: s.newSlot()}
-	s.jobMu.Lock()
-	s.inflight[k] = running{fate, s.cur}
-	s.jobMu.Unlock()
-	if !s.enabled.Load() {
-		s.revoke(k) // disabled since the request was taken: it was not in inflight yet
+	if !s.track(k, fate) {
+		fate.Release()
+		return nil, true // disabled since the request was taken
 	}
+	j := job{k: k, x: s.cur, gen: s.curGen, pre: &prepared{}, replay: replay, fate: fate, slot: s.newSlot()}
 	p, x := j.pre, s.cur
 	s.jobsWG.Add(1)
 	go func() {
@@ -438,7 +495,9 @@ func (s *Server) offload(k sessKey, refuse func(AbortCode) []reply, dest Address
 			s.st.abandoned.Add(1)
 		}
 		j.fail = fail
-		s.results <- j // room for every job: never blocks
+		// Room for every job: one in results holds its slot until
+		// finish, and at most WithMaxSessions slots are held.
+		s.results <- j
 	}()
 	return nil, true
 }
@@ -447,17 +506,12 @@ func (s *Server) offload(k sessKey, refuse func(AbortCode) []reply, dest Address
 // of its session, unless the job was revoked.
 func (s *Server) finish(j job) []reply {
 	j.slot.release()
-	s.jobMu.Lock()
-	current := s.inflight[j.k].fate == j.fate
-	if current {
-		delete(s.inflight, j.k)
-	}
-	s.jobMu.Unlock()
+	current := s.untrack(j.k, j.fate)
 	j.fail.Report(s.cfg.log)
 	if !current {
 		return nil
 	}
-	s.cur, s.pre = j.x, j.pre
+	s.cur, s.curGen, s.pre = j.x, j.gen, j.pre
 	defer func() { s.pre = nil }()
 	return j.replay()
 }
@@ -474,15 +528,23 @@ func (s *Server) dictRead(index uint16, sub uint8) (data []byte, err error) {
 	return data, err
 }
 
-// dictWrite is a remote write by the server, as dictRead for the write
-// hooks and the watchers.
-func (s *Server) dictWrite(index uint16, sub uint8, data []byte) (err error) {
+// dictWrite is a remote write by the server for session k: the result of
+// its job, or, for an object without a hook, the write itself. ended
+// reports that the server was disabled before it took effect: nothing was
+// written, and nothing is answered.
+func (s *Server) dictWrite(k sessKey, index uint16, sub uint8, data []byte) (ended bool, err error) {
 	if p := s.pre; p != nil {
-		return p.err
+		return false, p.err
+	}
+	_, fate := callback.NewFate(context.Background())
+	defer fate.Release()
+	if !s.track(k, fate) {
+		return true, nil
 	}
 	err = canopen.AbortGeneral
-	callback.Access(s.cfg.log, s.d, index, sub, true, func() { err = s.d.Write(index, sub, data) })
-	return err
+	fail, _ := fate.Inline("dictionary hook", callback.Func(func() { err = s.d.Write(index, sub, data) }))
+	fail.Report(s.cfg.log)
+	return !s.untrack(k, fate) && err != nil, err
 }
 
 // Stats returns a snapshot of the counters.
@@ -499,6 +561,7 @@ func (s *Server) Stats() ServerStats {
 	if s.evq != nil {
 		q := s.evq.Stats()
 		out.EventsDropped = q.Dropped + q.Discarded
+		out.UploadEventsDropped = q.LowLost
 		out.Abandoned += q.Abandoned
 	}
 	return out
@@ -557,6 +620,7 @@ func (s *Server) run(ctx context.Context, sub *canbus.Subscription) {
 // deadline (zero: none). The aborts are sent with the service's ctx, so
 // Close does not wait for a blocked bus.
 func (s *Server) expire(ctx context.Context) time.Time {
+	s.dropStale(s.generation())
 	now := s.now()
 	var next time.Time
 	for k, ss := range s.sessions {
@@ -620,7 +684,11 @@ func (s *Server) completes(rs []reply) []reply {
 
 // emit reports an event to the handler of WithEvents, through its queue.
 func (s *Server) emit(ev Event) {
-	if s.evq != nil {
+	switch {
+	case s.evq == nil:
+	case ev.ordinary():
+		s.evq.PushLow(ev)
+	default:
 		s.evq.Push(ev)
 	}
 }
@@ -690,19 +758,37 @@ func (s *Server) respond(to canopen.NodeID, m Message) []reply {
 
 // drop ends a session.
 func (s *Server) drop(k sessKey) {
-	if _, ok := s.sessions[k]; ok {
+	if ss, ok := s.sessions[k]; ok {
 		delete(s.sessions, k)
-		s.active.Add(-1)
+		s.jobMu.Lock()
+		if ss.gen == s.gen {
+			s.active--
+		}
+		s.jobMu.Unlock()
 	}
+}
+
+// end is a reply that ends whatever transfer session k has, with an abort:
+// the open session, or the decision or access in progress, which writes
+// nothing from then on.
+func (s *Server) end(k sessKey, index uint16, sub uint8, code AbortCode) []reply {
+	s.drop(k)
+	if x, ok := s.revoke(k); ok {
+		s.cur = x
+	}
+	return []reply{s.abort(k.client, k.id, index, sub, code)}
 }
 
 // open starts a session, replacing one with the same key.
 func (s *Server) open(k sessKey, ss *session) {
-	ss.deadline = s.now().Add(s.cfg.timeout)
-	if _, ok := s.sessions[k]; !ok {
-		s.active.Add(1)
-	}
+	s.drop(k)
+	ss.deadline, ss.gen = s.now().Add(s.cfg.timeout), s.curGen
 	s.sessions[k] = ss
+	s.jobMu.Lock()
+	if ss.gen == s.gen {
+		s.active++
+	}
+	s.jobMu.Unlock()
 }
 
 // handle processes one received frame and returns the responses.
@@ -711,9 +797,7 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 		// A frame without a receive timestamp cannot be ordered against
 		// SetEnabled: the state change disables the server.
 		if s.stopCommand(f) && !f.Timestamp.IsZero() && s.stopped(f.Timestamp) {
-			for k := range s.sessions {
-				s.drop(k)
-			}
+			s.dropStale(s.generation())
 		}
 		return nil
 	}
@@ -734,11 +818,12 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 		s.st.remote.Add(1)
 		return nil
 	}
+	// Read before enabled: a request taken belongs to the generation the
+	// server was enabled in.
+	s.curGen = s.generation()
+	s.dropStale(s.curGen)
 	if !s.enabled.Load() {
 		s.st.ignr.Add(1)
-		for k := range s.sessions {
-			s.drop(k)
-		}
 		return nil
 	}
 	s.st.requests.Add(1)
@@ -749,15 +834,14 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 	}
 	if err != nil {
 		ss := s.sessions[k]
-		s.drop(k)
 		code := AbortDLC
 		if errors.Is(err, ErrCommand) {
 			code = AbortCommand
 		}
 		if ss != nil {
-			return []reply{s.abort(client, m.Session, ss.index, ss.sub, code)}
+			return s.end(k, ss.index, ss.sub, code)
 		}
-		return []reply{s.abort(client, m.Session, m.Index, m.SubIndex, code)}
+		return s.end(k, m.Index, m.SubIndex, code)
 	}
 	switch m.Cmd {
 	case CmdDownloadExpedited, CmdUpload, CmdDownloadInit, CmdBulkInit:
@@ -790,8 +874,7 @@ func (s *Server) handle(f *canbus.Frame) []reply {
 		}
 		return nil
 	default: // a response command sent to a server
-		s.drop(k)
-		return []reply{s.abort(client, m.Session, m.Index, m.SubIndex, AbortCommand)}
+		return s.end(k, m.Index, m.SubIndex, AbortCommand)
 	}
 }
 
@@ -839,7 +922,9 @@ func (s *Server) initiate(k sessKey, m Message) []reply {
 		if code := s.decision(); code != 0 {
 			return refuse(code)
 		}
-		if err := s.dictWrite(m.Index, m.SubIndex, m.Data); err != nil {
+		if ended, err := s.dictWrite(k, m.Index, m.SubIndex, m.Data); ended {
+			return nil
+		} else if err != nil {
 			return refuse(codeOf(err))
 		}
 		s.st.downloads.Add(1)
@@ -920,13 +1005,9 @@ func (s *Server) segment(k sessKey, m Message) []reply {
 	ss := s.sessions[k]
 	bulk := m.Cmd == CmdBulkSegment || m.Cmd == CmdBulkLast
 	if ss == nil || ss.kind == kindUpload || (ss.kind == kindBulk) != bulk {
-		s.drop(k)
-		return []reply{s.abort(k.client, m.Session, 0, 0, AbortSession)}
+		return s.end(k, 0, 0, AbortSession)
 	}
-	fail := func(code AbortCode) []reply {
-		s.drop(k)
-		return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, code)}
-	}
+	fail := func(code AbortCode) []reply { return s.end(k, ss.index, ss.sub, code) }
 	ss.deadline = s.now().Add(s.cfg.timeout)
 	last := m.Cmd == CmdDownloadLast || m.Cmd == CmdBulkLast
 	if !last {
@@ -975,7 +1056,9 @@ func (s *Server) written(k sessKey, m Message, ss *session, xfer TransferType, b
 	if code := s.decision(); code != 0 {
 		return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, code)}
 	}
-	if err := s.dictWrite(ss.index, ss.sub, ss.buf); err != nil {
+	if ended, err := s.dictWrite(k, ss.index, ss.sub, ss.buf); ended {
+		return nil
+	} else if err != nil {
 		return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, codeOf(err))}
 	}
 	s.st.downloads.Add(1)
@@ -996,8 +1079,7 @@ func counter(n int) uint8 { return uint8(n & 0xFF) }
 func (s *Server) uploadSegment(k sessKey, m Message) []reply {
 	ss := s.sessions[k]
 	if ss == nil || ss.kind != kindUpload {
-		s.drop(k)
-		return []reply{s.abort(k.client, m.Session, 0, 0, AbortSession)}
+		return s.end(k, 0, 0, AbortSession)
 	}
 	n := ss.seq + 1
 	switch {
@@ -1007,8 +1089,7 @@ func (s *Server) uploadSegment(k sessKey, m Message) []reply {
 		s.st.dups.Add(1)
 		n = ss.seq
 	default:
-		s.drop(k)
-		return []reply{s.abort(k.client, m.Session, ss.index, ss.sub, AbortCounter)}
+		return s.end(k, ss.index, ss.sub, AbortCounter)
 	}
 	ss.deadline = s.now().Add(s.cfg.timeout)
 	off := (n - 1) * SegmentSize

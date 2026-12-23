@@ -43,30 +43,47 @@ changes, listed under Breaking. No option restores the behaviour before.
   (v0.10.0 to v0.11.0): it no longer counted among the
   `usdo.WithMaxSessions` accesses, so more than that many could run. Now:
   it counts until it returns, and with every place taken a transfer that
-  runs the application's code is refused with `usdo.AbortBusy`. Who
+  runs the application's code is refused with `usdo.AbortBusy`; this also
+  holds when the client aborts the transfer while the decision runs. Who
   notices: an application whose Authorizer does not end with its context.
   Migration: as above, or a larger `WithMaxSessions`.
 - USDO server: a transfer that ended writes nothing. Before (v0.10.0 to
   v0.11.0): when the client aborted a transfer or started another with the
-  same session, or the server was disabled (`SetEnabled(false)`, an NMT
-  stop with `usdo.WithStopFence`), while the transfer's decision or write
-  hook ran, only the answer was dropped: the value was still written. Now:
+  same session, the server aborted the session for another message of it,
+  or the server was disabled (`SetEnabled(false)`, an NMT stop with
+  `usdo.WithStopFence`, an NMT reset of a node), while the transfer's
+  decision or write hook ran, only the answer was dropped: the value was
+  still written. A segmented or bulk download open when the server was
+  disabled went on when it was enabled again before the next message
+  (v0.3.0 to v0.11.0). Now: such a download has ended, and its next
+  message is refused with `usdo.AbortSession`; for a decision or hook,
   the decision's context ends, a hook that has not started is not called,
   and the dictionary refuses the write. A client's abort of such a
   transfer is counted (`AbortsReceived`) and reported
   (`EventAbortReceived`), and `ServerStats.Abandoned` counts the call left
   running. Who notices: an application that saw the value written after
   such an end, and one that counts aborts.
-- SDO server: a decision that allows after the server was disabled is
-  late and refuses (`canopen.ErrLateDecision`, abort 0x05040000). Before:
-  the transfer went on. Who notices: a client whose transfer was being
-  decided when the node was stopped.
+- SDO server: disabling the server (`SetEnabled(false)`, an NMT stop)
+  ends the transfer in progress for good. Before: a segmented or block
+  transfer went on when the server was enabled again before the next
+  message, and one whose decision or write hook ran was written and
+  answered. Now: it writes nothing and gets no answer, as documented; a
+  decision that allows is late (`canopen.ErrLateDecision`), a hook still
+  running is abandoned (`HandlerAbandoned`). Who notices: a client whose
+  transfer was in progress when the node was stopped, and a hook that
+  itself stops the node. Migration: the client starts the transfer again.
 - `sdo.WithEvents` and `lss.WithDecisionHandler` deliver through a queue.
   Before: the service waited for the handler, which could delay every
   answer. Now: the handler runs on a goroutine of its own, in order, after
   the fact; 256 events wait at most, the oldest is dropped, counted
   (`EventsDropped`) and announced (`LostBefore`); `Close` waits for the
-  handler at most one second. Who notices: a handler that relied on the
+  handler at most one second. The events of ordinary uploads of an SDO or
+  USDO server (`EventDecided` that allowed, `EventCompleted`) wait in 256
+  places of their own and are counted in `UploadEventsDropped`, not in
+  `EventsDropped` (new for `usdo.WithEvents` too, which had one queue);
+  `LostBefore` counts the events lost of the class of the event that
+  carries it. The handler still gets all events in the order they
+  happened, one at a time. Who notices: a handler that relied on the
   service waiting, and a test that checks an event right after the
   transfer. Migration: wait for the event.
 - `lss.AssignHandler` runs beside the run of `Master.AssignAll`. Before:
@@ -75,7 +92,12 @@ changes, listed under Breaking. No option restores the behaviour before.
   services it called were part of the run. Now: on a goroutine of its own;
   a service it calls waits until the run ended; `AssignAll` returns when
   the handler got every assignment, its context ended or the master was
-  closed. Who notices: a handler that calls the LSS master, and one that
+  closed. A master runs the handler of one `AssignAll` at a time: while
+  one still runs, or has assignments waiting, the assignments of another
+  call are returned and counted (`MasterStats.EventsDropped`), not handed
+  to its handler. In a `Configure` function `AssignAll` does not wait for
+  the handler; `Master.Close` does, for at most one second. Who notices: a
+  handler that calls the LSS master, and one that
   uses variables of the caller while `AssignAll` runs. Migration: act on
   the assignments `AssignAll` returns.
 - The losses of the NMT command handler are counted apart. Before:
@@ -109,7 +131,8 @@ changes, listed under Breaking. No option restores the behaviour before.
   other events does not affect; `Stats.SecurityEventsDropped`.
 - `master.Event.LostBefore`, `sdo.Event.LostBefore`,
   `lss.Decision.LostBefore`.
-- `sdo.ServerStats.Busy` and `EventsDropped`; `lss.SlaveStats`
+- `sdo.ServerStats.Busy`, `EventsDropped` and `UploadEventsDropped`;
+  `usdo.ServerStats.UploadEventsDropped`; `lss.SlaveStats`
   `EventsDropped`; `lss.MasterStats` `HandlerAbandoned` and
   `EventsDropped`; `nmt.SlaveStats` and `node.Stats`
   `CommandEventsDropped`.
@@ -132,22 +155,31 @@ changes, listed under Breaking. No option restores the behaviour before.
 
 - New, each run against v0.11.0's code, where it fails: `sdo`
   `TestAbandonedDecisionsBounded`, `TestBlockedEventHandlerDelaysNothing`,
-  `TestDecisionAfterDisable`, `TestErrorInspectedInCall`; `usdo`
+  `TestDecisionAfterDisable`, `TestErrorInspectedInCall`,
+  `TestDisableEndsTransfer`; `usdo`
   `TestAbandonedDecisionKeepsPlace`, `TestEndedTransferWritesNothing`,
-  `TestAbortOfRunningTransfer`; `node` `TestHooksBoundedAcrossResets`,
+  `TestAbortOfRunningTransfer`, `TestAbortLoopKeepsPlaces`,
+  `TestServerAbortEndsAccess`, `TestDisableEndsSessions`,
+  `TestPollingKeepsRefusals`; `node` `TestFDResetEndsTransfer`,
+  `TestHooksBoundedAcrossResets`,
   `TestFailedSaveIsUncertain`; `nmt` `TestPanicValueBounded`; `lss`
   `TestBlockedDecisionHandlerDelaysNothing`,
   `TestAssignHandlerHoldsNothing`; `internal/callback`
   `TestPanicValueFormattedInCall`, `TestPanicValueEndsGoroutine`;
   `internal/deliver` `TestPanicValue`; `pdo` `TestReadErrorNotFormatted`.
 - New, for the added counters, handler and queues: `sdo` `TestEventLoss`,
-  `TestServerBusy`; `lss` `TestDecisionLoss`, `TestAssignHandlerServices`;
+  `TestServerBusy`, `TestPollingKeepsRefusals`; `usdo`
+  `TestDisabledRequestWritesNothing`; `lss` `TestDecisionLoss`,
+  `TestAssignHandlerServices`, `TestAssignHandlersBounded`;
   `master` `TestSecurityHandlerIndependent`, `TestSecurityHandlerBounded`,
   `TestSecurityHandlerClosesMaster`, `TestEventLostBefore`; `node`
   `TestSDOCountersAcrossResets`, `TestNodeCommandEventsCountedApart`;
   `nmt` `TestCommandEventsCountedApart`; `mpdo`
   `TestConsumerWhileHandlerBlocks`; `internal/callback` `TestFate`,
-  `TestSlotMax`.
+  `TestSlotMax`, `TestRevokedCallReportedOnce`, `TestInlineRevoked`;
+  `internal/deliver` `TestLanes`.
+- `pdo` `TestFDPadding` waits for the length counters it checks, which
+  follow the count of received frames.
 - `sdo` `TestAuthorizerFailures` waits for the events, which are no longer
   delivered before the answer.
 

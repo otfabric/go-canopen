@@ -231,7 +231,9 @@ AssignFastscan sets the Fastscan options (Max is ignored).
 func AssignHandler(h func(Assignment)) AssignOption
 ```
 
-AssignHandler calls h with each assignment as it is made, in order, on a goroutine of its own: the run does not wait for h, and h cannot delay the services on the bus or those of another caller. A service of the master h calls is a service of another caller: it waits for the run to end ([Master.AssignAll](#func-master-assignall)). Before it returns, AssignAll waits until h got every assignment, until its context ends or the master is closed: then h, when it still runs, is left running and counted (MasterStats.HandlerAbandoned), and the assignments it did not get are counted (MasterStats.EventsDropped); AssignAll returns all of them in any case. Inside a [Master.Configure](#func-master-configure) function, which holds the master, AssignAll does not wait for h. A handler that does not return normally is logged, and the run goes on.
+AssignHandler calls h with each assignment as it is made, in order, on a goroutine of its own: the run does not wait for h, and h cannot delay the services on the bus or those of another caller. A service of the master h calls is a service of another caller: it waits for the run to end ([Master.AssignAll](#func-master-assignall)). Before it returns, AssignAll waits until h got every assignment, until its context ends or the master is closed: then h, when it still runs, is left running and counted (MasterStats.HandlerAbandoned), and the assignments it did not get are counted (MasterStats.EventsDropped); AssignAll returns all of them in any case. Inside a [Master.Configure](#func-master-configure) function, which holds the master, AssignAll does not wait for h, which gets the assignments meanwhile; [Master.Close](#func-master-close) then waits for it, at most one second, and counts as AssignAll does.
+
+A master runs the handler of one AssignAll at a time: while one is still running, or has assignments waiting, from another call, h is not called, and the assignments are counted in MasterStats.EventsDropped. A handler that does not return normally is logged, and the run goes on.
 
 #### func AssignMax
 
@@ -448,6 +450,7 @@ type Master struct {
 	// goroutine of the sequence that holds seq
 	// marks the context of that sequence
 
+	// under mu: the last run of an AssignHandler
 	// a pointer: Master stays comparable
 
 	// 0 new, 1 started, 2 closed
@@ -493,7 +496,7 @@ AssignAll is one sequence: from its first frame to its last no service called fr
 func (m *Master) Close() error
 ```
 
-Close ends the subscription; a running service fails with canopen.ErrClosed, and so does a service started afterwards. It is safe to call more than once and from several goroutines. The master has no goroutine to wait for.
+Close ends the subscription; a running service fails with canopen.ErrClosed, and so does a service started afterwards. It is safe to call more than once and from several goroutines. The master has no goroutine to wait for but the one of an [AssignHandler](#func-assignhandler) given in a Configure function: Close waits at most one second for it.
 
 #### func (Master) Configure
 
@@ -711,8 +714,10 @@ type MasterStats struct {
 	Selections  uint64 `json:"selections"`  // successful switch state selective
 	Activations uint64 `json:"activations"` // activate bit timing requests sent
 	// HandlerAbandoned counts the handlers of [AssignHandler] still
-	// running when [Master.AssignAll] stopped waiting for them, and
-	// EventsDropped the assignments they did not get for that reason.
+	// running when [Master.AssignAll] (or, for one in a Configure
+	// function, [Master.Close]) stopped waiting for them, and
+	// EventsDropped the assignments not handed to a handler: for that
+	// reason, or because the handler of an earlier AssignAll still ran.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 	EventsDropped    uint64 `json:"eventsDropped"`
 }

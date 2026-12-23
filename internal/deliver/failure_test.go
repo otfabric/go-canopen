@@ -5,6 +5,7 @@ package deliver
 import (
 	"context"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -69,5 +70,44 @@ func TestCloseCtx(t *testing.T) {
 			t.Errorf("stats %+v", st)
 		}
 		close(hold)
+	})
+}
+
+// TestLanes: the values of the low lane displace none of the other lane's,
+// have a loss count of their own, and are delivered in the order pushed.
+func TestLanes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type got struct {
+			v    int
+			lost uint64
+		}
+		hold := make(chan struct{})
+		var out []got
+		q := NewLanes("h", 2, 2, nil, func(v int, lost uint64) { <-hold; out = append(out, got{v, lost}) })
+		q.Push(0)
+		synctest.Wait() // held
+		q.Push(1)
+		for v := 10; v < 15; v++ {
+			q.PushLow(v)
+		}
+		q.Push(2)
+		if st := q.Stats(); st.Dropped != 0 || st.LowLost != 3 || q.Idle() {
+			t.Errorf("%+v, want 3 lost of the low lane", st)
+		}
+		close(hold)
+		synctest.Wait()
+		want := []got{{0, 0}, {1, 0}, {13, 3}, {14, 0}, {2, 0}}
+		if !slices.Equal(out, want) {
+			t.Errorf("delivered %v, want %v", out, want)
+		}
+		if q.Over() {
+			t.Error("over before it was closed")
+		}
+		q.Finish()
+		q.PushLow(9)
+		q.Push(9)
+		if st := q.Stats(); st.LowLost != 4 || st.Discarded != 1 || !q.Over() {
+			t.Errorf("after Finish: %+v", st)
+		}
 	})
 }

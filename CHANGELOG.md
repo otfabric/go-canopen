@@ -9,7 +9,7 @@ is bounded and contained wherever a peer's request reaches it. SDO: at
 most four abandoned decisions and four abandoned hooks, over a node's
 resets too, then abort 0x08000021 (`ServerStats.Busy`). USDO: an abandoned
 decision keeps its place among `WithMaxSessions`, and a transfer that
-ended writes nothing. `sdo.WithEvents`, `lss.WithDecisionHandler` and
+ended, also because the server was disabled, writes nothing. `sdo.WithEvents`, `lss.WithDecisionHandler` and
 `lss.AssignHandler` no longer hold their service. The losses of NMT
 command events are counted apart (`CommandEventsDropped`); a failed
 `Store.Save` is reported as uncertain. Adds `master.WithSecurityHandler`.

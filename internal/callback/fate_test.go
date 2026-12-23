@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/otfabric/go-canopen"
 )
@@ -66,7 +67,6 @@ func TestFate(t *testing.T) {
 func TestSlotMax(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := Slot{Max: 2}
-		var g Guard
 		log := slog.New(slog.DiscardHandler)
 		hold := make(chan struct{})
 		ctx, cancel := context.WithCancel(context.Background())
@@ -75,7 +75,7 @@ func TestSlotMax(t *testing.T) {
 		if v := s.Decide(ctx, log, "a", block); v.Result != Abandoned || !errors.Is(v.Err, canopen.ErrLateDecision) || v.App {
 			t.Errorf("first decision %+v", v)
 		}
-		if _, r := s.CallGuard(ctx, &g, "b", Func(func() { <-hold })); r != Abandoned {
+		if _, r := s.Call(ctx, 0, "b", Func(func() { <-hold })); r != Abandoned {
 			t.Errorf("second call %v", r)
 		}
 		if v := s.Decide(context.Background(), log, "a", block); v.Result != Refused || !errors.Is(v.Err, canopen.ErrBusy) || v.App {
@@ -91,4 +91,70 @@ func TestSlotMax(t *testing.T) {
 			t.Errorf("decision after the calls returned %+v", v)
 		}
 	})
+}
+
+// TestRevokedCallReportedOnce: a call revoked while it runs is Abandoned
+// also when it ended before the waiter saw its context end: ended ran, and
+// a result besides would release its place twice.
+func TestRevokedCallReportedOnce(t *testing.T) {
+	hook := func(string) { time.Sleep(20 * time.Millisecond) } // the waiter sees the context first
+	testHookEnded.Store(&hook)
+	defer testHookEnded.Store(nil)
+	ctx, f := NewFate(context.Background())
+	var ended atomic.Int32
+	_, r := f.Call(ctx, "cb", Func(f.Revoke), func() { ended.Add(1) })
+	if r != Abandoned || ended.Load() != 1 {
+		t.Errorf("result %v, ended ran %d times, want Abandoned and once", r, ended.Load())
+	}
+}
+
+// TestInlineRevoked: an access on the server's own goroutine changes
+// nothing once its transfer was revoked or its term ended, and the
+// goroutine is free again afterwards.
+func TestInlineRevoked(t *testing.T) {
+	commit := func() bool {
+		ok := BeginCommit()
+		if ok {
+			EndCommit()
+		}
+		return ok
+	}
+	_, f := NewFate(context.Background())
+	if _, r := f.Inline("a", Func(func() {
+		f.Revoke()
+		if commit() {
+			t.Error("a revoked access changed the dictionary")
+		}
+	})); r != Returned {
+		t.Errorf("Inline: %v", r)
+	}
+	if _, r := f.Inline("a", Func(func() { t.Error("called") })); r != Refused {
+		t.Errorf("Inline after Revoke: %v, want Refused", r)
+	}
+	var term Term
+	gen := term.Gen()
+	if _, r := term.Inline(gen, "a", Func(func() {
+		if !commit() {
+			t.Error("an access of the current term was refused")
+		}
+		term.End()
+		if commit() {
+			t.Error("an access changed the dictionary after its term")
+		}
+	})); r != Returned {
+		t.Errorf("Term.Inline: %v", r)
+	}
+	if !commit() {
+		t.Error("the goroutine counts as abandoned after the access")
+	}
+	if _, r := term.Inline(gen, "a", Func(func() { t.Error("called") })); r != Refused {
+		t.Errorf("Term.Inline of an earlier term: %v, want Refused", r)
+	}
+	var s Slot
+	if _, r := term.Call(context.Background(), gen, &s, "a", Func(func() { t.Error("called") })); r != Abandoned {
+		t.Errorf("Term.Call of an earlier term: %v, want Abandoned", r)
+	}
+	if fail, r := term.Inline(term.Gen(), "a", Func(func() { panic("x") })); r != Returned || fail == nil {
+		t.Errorf("Term.Inline of a panic: %v, %v", fail, r)
+	}
 }

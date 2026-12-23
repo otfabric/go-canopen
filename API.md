@@ -73,7 +73,7 @@ Conventions shared by every package:
 | `NewServer(bus, d, opts...)` | Server for a dictionary (COB-IDs from 0x1200 or defaults); `SetEnabled`, `COBIDs` |
 | Options | `WithTimeout`, `WithLogger`, `WithCOBIDs`, `WithBlockSize`, `WithCRC`, `WithMaxSize` (both); `WithBlockMode` (`BlockNever`, `BlockAlways`, `BlockAuto`), `WithBlockThreshold`, `WithProtocolSwitch`, `WithRetries` (client); `WithResetFence` (server: no answer after an NMT reset or stop command, used by `node`); `WithFenced` (server: silent until `Fence`), `Server.Fence` (ignore requests received earlier, by receive timestamp) |
 | `WithAuthorizer(a)`, `Authorizer`, `Request` (server) | The decision point of every transfer: `Request` holds the ID, operation, transfer type, object, the complete data of a download and the COB-IDs; refused with the `canopen.AbortCode` of the error |
-| `WithEvents(h)`, `Event`, `EventKind` (server) | The facts of every transfer: decided, abort sent, abort received, completed; queued (256), `Event.LostBefore` |
+| `WithEvents(h)`, `Event`, `EventKind` (server) | The facts of every transfer: decided, abort sent, abort received, completed; queued (256, and 256 for the events of ordinary uploads), `Event.LostBefore` |
 | `CRC16` | The block transfer CRC (CRC-16-CCITT) |
 | `ClientStats`, `ServerStats` | Counters |
 

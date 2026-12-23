@@ -55,7 +55,7 @@ reset (and after a reset the NMT Authorizer refused).
 | Service | Stats type | Counters |
 |---------|------------|----------|
 | SDO client | `sdo.ClientStats` | uploads, downloads, blockTransfers, bytesUploaded, bytesDownloaded, failed, abortsSent, abortsReceived, timeouts, retries, reacks, ignored |
-| SDO server | `sdo.ServerStats` | requests, uploads, downloads, blockTransfers, protocolSwitch, bytesUploaded, bytesDownloaded, abortsSent, abortsReceived, timeouts, restarts, reacks, ignored, handlerAbandoned, busy (refused: four abandoned decisions or hooks still run), eventsDropped; the last three of a node's server count since the node was made |
+| SDO server | `sdo.ServerStats` | requests, uploads, downloads, blockTransfers, protocolSwitch, bytesUploaded, bytesDownloaded, abortsSent, abortsReceived, timeouts, restarts, reacks, ignored, handlerAbandoned, busy (refused: four abandoned decisions or hooks still run), eventsDropped, uploadEventsDropped (events of ordinary uploads); the last four of a node's server count since the node was made |
 | NMT master | `nmt.MasterStats` | sent |
 | NMT slave | `nmt.SlaveStats` | commands (addressed to the node), refused (by `WithAuthorizer`), ignored, invalid, bootUps, resets, handlerTimeouts, handlersSkipped, eventsDropped (state handler), commandEventsDropped (command handler), handlerAbandoned |
 | Heartbeat producer | `nmt.HeartbeatProducerStats` | sent, skipped (Initialising), errors |
@@ -65,7 +65,7 @@ reset (and after a reset the NMT Authorizer refused).
 | RPDO | `pdo.RPDOStats` | received, applied, ignored, short, long, overwritten, writeErrors, timeouts, outsideWindow (synchronous PDOs received after the SYNC window), busy, dropped (PDOs the bus dropped), coalesced (PDOs replaced while one waited to be written), eventsDropped, handlerAbandoned, clockTimeouts |
 | MPDO producer / consumer | `mpdo.ProducerStats`, `ConsumerStats` | sent, sendErrors, refused, inhibited / received, ignored, short, wrongMode, otherNode, notDispatched, noObject, notMappable, writeErrors, applied, lost, abandoned, eventsDropped, handlerAbandoned |
 | LSS master / slave | `lss.MasterStats`, `SlaveStats` | sent, responses, unexpected, timeouts, retries, queries, restarts, assigned, conflicts, refusals, inquiries, identifies, selections, activations, handlerAbandoned, eventsDropped (assign handler) / received, ignored, responses, sendErrors, selected, nodeIds, refused, stores, handlerAbandoned, eventsDropped (decision handler) |
-| USDO client / server | `usdo.ClientStats`, `ServerStats` | uploads, downloads, bulk, bytesUploaded, bytesDownloaded, failed, abortsSent, abortsReceived, timeouts, ignored / requests, uploads, downloads, segmented, bulk, bytes, aborts, timeouts, restarts, busy, duplicates, remote (routed requests ignored), ignored, sendErrors, abandoned, eventsDropped |
+| USDO client / server | `usdo.ClientStats`, `ServerStats` | uploads, downloads, bulk, bytesUploaded, bytesDownloaded, failed, abortsSent, abortsReceived, timeouts, ignored / requests, uploads, downloads, segmented, bulk, bytes, aborts, timeouts, restarts, busy, duplicates, remote (routed requests ignored), ignored, sendErrors, abandoned, eventsDropped, uploadEventsDropped (events of ordinary uploads) |
 | PDO listener (master) | `pdo.ListenerStats` | received, errors, lost, eventsDropped, handlerAbandoned |
 | SYNC producer / consumer | `syncobj.ProducerStats`, `ConsumerStats` | sent, errors / received, lengthErrors, counterErrors, eventsDropped, handlerAbandoned |
 | EMCY producer / consumer | `emcy.ProducerStats`, `ConsumerStats` | sent, queued, suppressed, dropped, errors, clockFailures / received, resets, invalid, dropped (messages the bus dropped), eventsDropped, handlerAbandoned |
@@ -155,10 +155,16 @@ of its service and delivered in order on a goroutine of its own:
 | Delivery | At most once, in order, after the fact: it cannot change the outcome it reports. The counters of the outcomes (`abortsSent`, `refused`, `assigned`, ...) do not depend on a consumer | `sdo`, `usdo` `TestEvents` |
 | Shutdown | `Close` delivers what is queued for at most one second, then discards and counts it, and abandons a consumer still running (`HandlerAbandoned`). The queue of a node's SDO servers lasts from the node's creation to its `Close`, over every reset | `sdo` `TestEventLoss`, `TestCloseAbandonsEventHandler`; `node` `TestSDOCountersAcrossResets` |
 
-Every event of `sdo.WithEvents` and `usdo.WithEvents` is a fact:
-completed transfers share the queue with refusals, so a consumer that
-needs the refusals only still has to keep up with all of them, or read
-the counters. What the cyclic services detect (a PDO or MPDO of a wrong
+The events of ordinary uploads of `sdo.Server` and `usdo.Server` (an
+`EventDecided` that allowed, an `EventCompleted`) wait in 256 places of
+their own, counted in `UploadEventsDropped` only: a client that polls the
+server displaces no refusal, no abort and no event of a download
+(`TestPollingKeepsRefusals` in `sdo` and `usdo`). `LostBefore` counts the
+events lost of the class of the event that carries it; the consumer gets
+the events of both classes in the order they happened, one at a time. A
+transfer that ends because the server is disabled has no event of its
+end. The assignments a master could not hand to an `lss.AssignHandler`
+are counted in `lss.MasterStats.EventsDropped`. What the cyclic services detect (a PDO or MPDO of a wrong
 length, a SYNC of a wrong length or counter, a node guarding response
 with a wrong toggle bit) is reported by counters, which no consumer and
 no queue can lose: `pdo.RPDOStats` short and long, `mpdo.ConsumerStats`

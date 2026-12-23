@@ -41,7 +41,7 @@ type ServerStats struct {
 	// HandlerAbandoned counts the calls of the application's code the
 	// server stopped waiting for and left running: decisions of the
 	// Authorizer past their deadline, and decisions, dictionary hooks and
-	// event handlers at Close.
+	// event handlers at Close, and hooks running when the server was disabled.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 	// Busy counts transfers refused with [canopen.AbortLocalControl]
 	// because four decisions, or four dictionary hooks, the server had
@@ -50,6 +50,10 @@ type ServerStats struct {
 	// EventsDropped counts the events of [WithEvents] dropped because the
 	// handler's queue was full, or discarded by Close.
 	EventsDropped uint64 `json:"eventsDropped"`
+	// UploadEventsDropped counts, apart from EventsDropped, the events of
+	// ordinary uploads (allowed by the Authorizer, completed) dropped or
+	// discarded: they wait in 256 places of their own ([WithEvents]).
+	UploadEventsDropped uint64 `json:"uploadEventsDropped"`
 }
 
 type serverStats struct {
@@ -89,6 +93,10 @@ type Server struct {
 
 	enMu      sync.Mutex // orders SetEnabled and a stop command (WithResetFence)
 	enabledAt time.Time  // the last SetEnabled(true), under enMu
+	// term is ended whenever the server is disabled: a transfer started
+	// before writes nothing and gets no answer after, also when the server
+	// was enabled again.
+	term callback.Term
 
 	mu       sync.Mutex
 	started  bool
@@ -123,7 +131,7 @@ func NewServer(bus canopen.Bus, d *od.Dictionary, opts ...ServerOption) (*Server
 	}
 	if h := cfg.events; h != nil {
 		q := s.share.Queue(func() sdoshare.Events {
-			return deliver.New("sdo event handler", eventQueue, cfg.log, func(ev Event, lost uint64) {
+			return deliver.NewLanes("sdo event handler", eventQueue, eventQueue, cfg.log, func(ev Event, lost uint64) {
 				ev.LostBefore = lost
 				h(ev)
 			})
@@ -279,7 +287,10 @@ func (s *Server) Fence() {
 
 // SetEnabled enables (the default) or disables the server. A disabled
 // server ignores requests and drops a transfer in progress without an
-// abort, as a node in the NMT state stopped does. With [WithResetFence],
+// abort, as a node in the NMT state stopped does: once SetEnabled(false)
+// returned, that transfer writes nothing, also when its decision or hook
+// still runs (the hook is abandoned, ServerStats.HandlerAbandoned) or the
+// server is enabled again, and the server sends nothing for it. With [WithResetFence],
 // a stop command received before SetEnabled(true) does not disable the
 // server again, however late the server gets to it.
 func (s *Server) SetEnabled(on bool) {
@@ -289,6 +300,9 @@ func (s *Server) SetEnabled(on bool) {
 		s.enabledAt = time.Now()
 	}
 	s.enabled.Store(on)
+	if !on {
+		s.term.End()
+	}
 }
 
 // stopped disables the server for a stop command received at (its
@@ -304,6 +318,7 @@ func (s *Server) stopped(at time.Time) bool {
 		return false
 	}
 	s.enabled.Store(false)
+	s.term.End()
 	return true
 }
 
@@ -322,16 +337,22 @@ func (s *Server) Stats() ServerStats {
 		Ignored: st.ignored.Load(), SendErrors: st.sendErrors.Load(),
 		HandlerAbandoned: s.share.Authorizer.Abandoned() + s.share.Hook.Abandoned() + q.Abandoned,
 		Busy:             s.share.Authorizer.Refused() + s.share.Hook.Refused(),
-		EventsDropped:    q.Dropped + q.Discarded,
+		EventsDropped:    q.Dropped + q.Discarded, UploadEventsDropped: q.LowLost,
 	}
 }
 
 func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machine {
-	m := &machine{
-		d: s.d, out: send, maxSize: s.cfg.maxSize, blkSize: u8(s.cfg.blkSize),
+	var m *machine
+	m = &machine{
+		d: s.d, out: func(f frame) error {
+			if m.gen != s.term.Gen() {
+				return errDisabled
+			}
+			return send(f)
+		}, maxSize: s.cfg.maxSize, blkSize: u8(s.cfg.blkSize),
 		crcOK: s.cfg.crc, st: &s.st, c2s: s.c2s, s2c: s.s2c,
 	}
-	m.guarded(ctx, s.log, &s.share.Hook)
+	m.guarded(ctx, s.log, &s.share.Hook, &s.term)
 	if a := s.cfg.authorize; a != nil {
 		m.decide = func(req Request) error {
 			dctx, cancel := context.WithTimeout(ctx, s.cfg.timeout)
@@ -350,7 +371,7 @@ func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machin
 				return j
 			case v.Result == callback.Refused:
 				return &judged{code: canopen.AbortLocalControl, err: v.Err}
-			case v.Err == nil && !s.Enabled():
+			case v.Err == nil && (m.gen != s.term.Gen() || !s.Enabled()):
 				// The server was disabled while the decision was made: the
 				// decision was about a node that answered.
 				return fmt.Errorf("%w: the server was disabled meanwhile", canopen.ErrLateDecision)
@@ -359,10 +380,20 @@ func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machin
 		}
 	}
 	if q := s.evq; q != nil {
-		m.event = q.Push
+		m.event = func(ev Event) {
+			if ev.ordinary() {
+				q.PushLow(ev)
+			} else {
+				q.Push(ev)
+			}
+		}
 	}
 	return m
 }
+
+// errDisabled is the error of an answer that is not sent because the
+// server was disabled since the request was received.
+var errDisabled = errors.New("sdo: the server was disabled")
 
 // run receives requests until the context ends. It owns the machine.
 func (s *Server) run(ctx context.Context) {
@@ -408,6 +439,12 @@ func (s *Server) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// Read before enabled: a request taken is of the term it was
+		// enabled in. A transfer of an earlier one is dropped.
+		if gen := s.term.Gen(); gen != m.gen {
+			m.reset()
+			m.gen = gen
+		}
 		if err != nil {
 			if !errors.Is(err, context.DeadlineExceeded) {
 				return // subscription closed: the bus is gone
@@ -432,6 +469,7 @@ func (s *Server) run(ctx context.Context) {
 				// from before the reset must not reopen the server).
 				s.fenced.Store(true)
 				s.enabled.Store(false)
+				s.term.End()
 				m.reset()
 			case canopen.NMTStop:
 				// A frame without a receive timestamp cannot be ordered

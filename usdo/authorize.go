@@ -158,9 +158,17 @@ type Event struct {
 	SubIndex uint8
 	Code     AbortCode
 	Err      error
-	// LostBefore is how many events the handler's queue dropped since the
-	// event before this one ([WithEvents]).
+	// LostBefore is how many events were dropped since the event of the
+	// same class (events of ordinary uploads, all others) before this one
+	// ([WithEvents]).
 	LostBefore uint64
+}
+
+// ordinary reports whether the event is of an upload that goes as it
+// should: allowed, or completed. Those wait apart from the refusals, the
+// aborts and the downloads ([WithEvents]).
+func (ev *Event) ordinary() bool {
+	return ev.Op == OpUpload && (ev.Kind == EventCompleted || ev.Kind == EventDecided && ev.Code == 0)
 }
 
 // WithAuthorizer makes a [Server] ask a before every transfer accesses
@@ -198,7 +206,11 @@ func WithAuthorizer(a Authorizer) Option { return func(c *config) { c.authorize 
 // goroutine of its own: the server does not wait for h. At most 256
 // events wait for h; when the queue is full the oldest is dropped,
 // counted (ServerStats.EventsDropped) and reported in the next event
-// delivered (Event.LostBefore). A panic or runtime.Goexit in h is logged
+// delivered (Event.LostBefore). The events of ordinary uploads
+// (EventDecided that allowed, EventCompleted) wait in 256 places of their
+// own and are counted apart (ServerStats.UploadEventsDropped): a client
+// that polls the server displaces no refusal, abort or download. The order
+// of all is kept. A panic or runtime.Goexit in h is logged
 // and changes nothing the server does. Only a Server uses it: [NewClient] fails with it.
 func WithEvents(h func(Event)) Option { return func(c *config) { c.events = h } }
 

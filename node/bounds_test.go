@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/otfabric/go-canbus/virtual"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/cdcf"
 	"github.com/otfabric/go-canopen/internal/nettest"
@@ -19,6 +20,7 @@ import (
 	"github.com/otfabric/go-canopen/od"
 	"github.com/otfabric/go-canopen/sdo"
 	"github.com/otfabric/go-canopen/store"
+	"github.com/otfabric/go-canopen/usdo"
 )
 
 // resetComm resets the node's communication over the bus and waits for it.
@@ -202,5 +204,43 @@ func TestFailedSaveIsUncertain(t *testing.T) {
 				t.Errorf("saved %v", saved)
 			}
 		})
+	}
+}
+
+// TestFDResetEndsTransfer: a USDO download open at an NMT reset
+// communication has ended: its last segment after the boot-up writes
+// nothing.
+func TestFDResetEndsTransfer(t *testing.T) {
+	ports := testbus.Ports(t, 2, virtual.WithFD())
+	d := fdDict(t, 5)
+	n := startNode(t, ports[0], d, node.WithFD(true))
+	p := newFDPeer(t, ports[1])
+	waitState(t, n, canopen.StatePreOperational)
+	send := func(m usdo.Message) {
+		t.Helper()
+		f, err := usdo.Frame(m, 1, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.send(f)
+	}
+	for p.upload(); !p.answer(); p.upload() { // until the server answers
+	}
+	p.settle()
+	send(usdo.Message{Dest: usdo.Node(5), Cmd: usdo.CmdDownloadInit, Session: 1, Index: 0x1017, Size: 2})
+	nettest.Eventually(t, 5*time.Second, "the transfer open", func() bool { return n.USDOServer().Sessions() == 1 })
+	before := n.Stats().Resets
+	p.nmt(canopen.NMTResetCommunication, 5)
+	nettest.Eventually(t, 5*time.Second, "the reset", func() bool {
+		return n.Stats().Resets > before && n.USDOServer().Enabled() && n.State() == canopen.StatePreOperational
+	})
+	if s := n.USDOServer().Sessions(); s != 0 {
+		t.Errorf("%d sessions after the reset", s)
+	}
+	aborts := n.Stats().USDO.AbortsSent
+	send(usdo.Message{Dest: usdo.Node(5), Cmd: usdo.CmdDownloadLast, Session: 1, Data: []byte{0x34, 0x12}})
+	nettest.Eventually(t, 5*time.Second, "an abort", func() bool { return n.Stats().USDO.AbortsSent > aborts })
+	if v, _ := d.GetUint(0x1017, 0); v == 0x1234 || n.Stats().USDO.Downloads != 0 {
+		t.Errorf("0x1017 = 0x%X written by a transfer from before the reset", v)
 	}
 }

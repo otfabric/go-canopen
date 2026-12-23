@@ -40,8 +40,10 @@ type machine struct {
 	// normally (AbortGeneral) or was not made (AbortLocalControl).
 	guard func(callback.Caller) error
 	acc   *access // the dictionary access in progress; replaced when abandoned
-	g     callback.Guard
-	out   func(frame) error
+	// gen is the term of the server (callback.Term) the message being
+	// handled, and so the transfer in progress, belongs to.
+	gen uint64
+	out func(frame) error
 	// decide, when set, is the Authorizer of the server: it decides a
 	// transfer before the dictionary is accessed (WithAuthorizer).
 	decide func(Request) error
@@ -421,11 +423,13 @@ func (a *access) Call() {
 // normally. When ctx (the server's: Close) ends while a hook runs, the
 // hook is abandoned: it goes on on its own goroutine, the dictionary
 // refuses its writes, and the access fails. While it runs, slot refuses the
-// next access that runs a hook with AbortLocalControl.
-func (m *machine) guarded(ctx context.Context, log *slog.Logger, slot *callback.Slot) {
+// next access that runs a hook with AbortLocalControl. The end of the
+// term the transfer started in does the same, and an access of either kind
+// writes nothing after it.
+func (m *machine) guarded(ctx context.Context, log *slog.Logger, slot *callback.Slot, term *callback.Term) {
 	m.guard = func(c callback.Caller) error {
 		if odcode.Runs(m.d, m.index, m.sub, m.acc.write) {
-			fail, r := slot.CallGuard(ctx, &m.g, "dictionary hook", c)
+			fail, r := term.Call(ctx, m.gen, slot, "dictionary hook", c)
 			switch r {
 			case callback.Abandoned:
 				m.acc = new(access) // the abandoned goroutine keeps the old one
@@ -436,7 +440,11 @@ func (m *machine) guarded(ctx context.Context, log *slog.Logger, slot *callback.
 			}
 			return failure(fail, log)
 		}
-		return failure(callback.Inline("dictionary hook", func() { c.Call() }), log)
+		fail, r := term.Inline(m.gen, "dictionary hook", c)
+		if r == callback.Refused {
+			return canopen.AbortGeneral // not sent: the server was disabled
+		}
+		return failure(fail, log)
 	}
 }
 

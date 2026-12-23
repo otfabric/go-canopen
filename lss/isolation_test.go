@@ -161,3 +161,67 @@ func TestAssignHandlerServices(t *testing.T) {
 		}
 	})
 }
+
+// TestAssignHandlersBounded (C1, C5, C6): handlers that do not return cost
+// a master one goroutine, however many runs; the assignments of the runs
+// after are returned and counted, and a handler is called again once the
+// last one returned.
+func TestAssignHandlersBounded(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m, slaves := network(t, 1, 1)
+			hold := make(chan struct{})
+			running := 0
+			run := func(h func(Assignment)) {
+				t.Helper()
+				_ = m.SwitchStateGlobal(context.Background(), Waiting)
+				if err := slaves[0].SetNodeID(Unconfigured); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				done := func() {}
+				if nested {
+					var err error
+					if ctx, done, err = m.sequence(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				as, err := m.AssignAll(ctx, 10, AssignHandler(h))
+				done()
+				if err != nil || len(as) != 1 {
+					t.Fatalf("AssignAll = %v, %v", as, err)
+				}
+				synctest.Wait()
+			}
+			for range 5 {
+				run(func(Assignment) { running++; <-hold })
+			}
+			if running != 1 {
+				t.Errorf("nested %v: %d handlers run, want 1", nested, running)
+			}
+			if st := m.Stats(); st.EventsDropped != 4 {
+				t.Errorf("nested %v: %d assignments counted, want 4", nested, st.EventsDropped)
+			}
+			start := time.Now()
+			if nested {
+				_ = m.Close()
+				if d := time.Since(start); d > time.Second {
+					t.Errorf("Close took %v", d)
+				}
+			}
+			if st := m.Stats(); st.HandlerAbandoned != 1 {
+				t.Errorf("nested %v: %d handlers abandoned, want 1", nested, st.HandlerAbandoned)
+			}
+			close(hold)
+			synctest.Wait()
+			if !nested {
+				called := false
+				run(func(Assignment) { called = true })
+				if !called {
+					t.Error("no handler called after the last one returned")
+				}
+			}
+		})
+	}
+}

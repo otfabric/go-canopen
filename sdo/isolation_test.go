@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/od"
 )
 
@@ -204,5 +205,110 @@ func TestServerBusy(t *testing.T) {
 	}
 	if st := s.Stats(); st.HandlerAbandoned != 4 || st.Busy != 3 {
 		t.Errorf("abandoned %d, busy %d, want 4 and 3", st.HandlerAbandoned, st.Busy)
+	}
+}
+
+// TestDisableEndsTransfer: a transfer open when the server is disabled has
+// ended: neither its next message nor a hook or decision that still runs
+// writes, also when the server was enabled again meanwhile, and nothing is
+// sent for it.
+func TestDisableEndsTransfer(t *testing.T) {
+	toggle := func(s *Server) { s.SetEnabled(false); s.SetEnabled(true) }
+	for _, stage := range []string{"decision", "hook"} {
+		t.Run(stage, func(t *testing.T) {
+			entered, hold := make(chan struct{}), make(chan struct{})
+			block := func() { close(entered); <-hold }
+			var opts []ServerOption
+			if stage == "decision" {
+				opts = append(opts, WithAuthorizer(func(context.Context, Request) error { block(); return nil }))
+			}
+			c, s, d := setup(t, opts, WithTimeout(300*time.Millisecond))
+			if stage == "hook" {
+				d.OnWrite(idxU8, 0, func(*od.Variable, []byte) error { block(); return nil })
+			}
+			before, _ := d.GetUint(idxU8, 0)
+			done := make(chan error, 1)
+			go func() { done <- c.WriteUint8(ctxT(t), idxU8, 0, 0x5A) }()
+			<-entered
+			toggle(s)
+			close(hold)
+			if err := <-done; !errors.Is(err, canopen.ErrTimeout) {
+				t.Errorf("download: %v, want no answer", err)
+			}
+			if v, _ := d.GetUint(idxU8, 0); v != before || s.Stats().Downloads != 0 {
+				t.Errorf("value 0x%X written after the server was disabled", v)
+			}
+		})
+	}
+	t.Run("segment", func(t *testing.T) {
+		a, b := testbus.Pair(t)
+		d := testDict(t)
+		s, err := NewServer(a, d, WithCOBIDs(0x605, 0x585))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		sub, err := b.Subscribe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, _ := d.GetUint(idxU8, 0)
+		send := func(data ...byte) frame {
+			t.Helper()
+			var f frame
+			copy(f[:], data)
+			cf := canFrame(0x605, f)
+			if err := b.Send(ctxT(t), &cf); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				got, err := sub.Receive(ctxT(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r, ok := payload(&got); ok && got.ID == 0x585 {
+					return r
+				}
+			}
+		}
+		send(ccsInitiateDownload<<5|1, byte(idxU8&0xFF), byte(idxU8>>8), 0, 1) // segmented, 1 byte
+		toggle(s)
+		if r := send(6<<1|1, 0x5A); r[0] != abortByte { // the last segment
+			t.Errorf("answer % X, want an abort", r)
+		}
+		if v, _ := d.GetUint(idxU8, 0); v != before {
+			t.Errorf("value 0x%X written after the server was disabled", v)
+		}
+	})
+}
+
+// TestPollingKeepsRefusals (OBS-R03): the events of ordinary uploads
+// displace no refusal and are counted apart.
+func TestPollingKeepsRefusals(t *testing.T) {
+	hold := make(chan struct{})
+	got := make(chan Event, 4*eventQueue)
+	c, s, _ := setup(t, []ServerOption{WithAuthorizer(func(_ context.Context, r Request) error {
+		if r.Op == OpDownload {
+			return canopen.AbortReadOnly
+		}
+		return nil
+	}), WithEvents(func(ev Event) { <-hold; got <- ev })})
+	ctx := ctxT(t)
+	wantAbort(t, c.WriteUint8(ctx, idxU8, 0, 1), canopen.AbortReadOnly, true)
+	for range eventQueue + 50 {
+		if _, err := c.Upload(ctx, idxU8, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st := s.Stats(); st.EventsDropped != 0 || st.UploadEventsDropped == 0 {
+		t.Errorf("events dropped %d, of uploads %d", st.EventsDropped, st.UploadEventsDropped)
+	}
+	close(hold)
+	first, second := <-got, <-got
+	if first.Kind != EventDecided || first.Code != canopen.AbortReadOnly || second.Kind != EventAbortSent {
+		t.Errorf("first events %+v, %+v, want the refusal", first, second)
 	}
 }

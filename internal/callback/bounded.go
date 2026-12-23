@@ -160,6 +160,112 @@ func (f *Fate) Call(ctx context.Context, name string, c Caller, ended func()) (*
 	return callCtx(ctx, 0, name, c, ended, cl)
 }
 
+// Inline runs c on the calling goroutine as the call f belongs to: c runs
+// none of the application's code, but Revoke refuses its changes as it does
+// those of Call. It is Refused when f was revoked before.
+func (f *Fate) Inline(name string, c Caller) (*Failure, Result) {
+	cl := &call{}
+	f.mu.Lock()
+	if f.revoked {
+		f.mu.Unlock()
+		return nil, Refused
+	}
+	f.cl = cl
+	f.mu.Unlock()
+	cl.start()
+	defer cl.end()
+	return Inline(name, c.Call), Returned
+}
+
+// Term is the period in which a server serves: [Term.End] ends it (the
+// server was disabled) and with it the access in progress, and a new one
+// starts. A transfer belongs to the term it started in ([Term.Gen]): an
+// access it makes in a later one is not made. The zero value is ready. It
+// is for a server that makes one access at a time, always from the same
+// goroutine.
+type Term struct {
+	mu   sync.Mutex
+	gen  uint64
+	fate *Fate  // the access in progress on a goroutine of its own
+	cl   *call  // the access in progress on the server's goroutine
+	own  call   // cl's, kept so that such an access allocates nothing
+	raw  uint64 // the server's goroutine
+}
+
+// Gen identifies the current term.
+func (t *Term) Gen() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.gen
+}
+
+// End ends the term: when it returns, a change of the dictionary the
+// access in progress made is complete, and no access of the term makes
+// another.
+func (t *Term) End() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.gen++
+	if t.fate != nil {
+		t.fate.Revoke()
+	}
+	if t.cl != nil {
+		t.cl.abandon()
+	}
+}
+
+// Inline runs c, which runs none of the application's code, on the
+// calling goroutine, as an access of term gen: Refused when that ended.
+func (t *Term) Inline(gen uint64, name string, c Caller) (*Failure, Result) {
+	if t.raw == 0 {
+		t.raw = goid.Raw()
+	}
+	t.mu.Lock()
+	if t.gen != gen {
+		t.mu.Unlock()
+		return nil, Refused
+	}
+	t.own.raw, t.own.abandoned, t.own.ended = t.raw, false, false
+	t.cl = &t.own
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.cl = nil
+		t.own.end()
+		t.mu.Unlock()
+	}()
+	return Inline(name, c.Call), Returned
+}
+
+// Call runs c, the application's code, in the slot s with no bound but
+// ctx and the end of term gen: Abandoned when that ended, before c was
+// called or while it ran.
+func (t *Term) Call(ctx context.Context, gen uint64, s *Slot, name string, c Caller) (*Failure, Result) {
+	ctx, fate := NewFate(ctx)
+	defer fate.Release()
+	t.mu.Lock()
+	if t.gen != gen {
+		t.mu.Unlock()
+		return nil, Abandoned
+	}
+	t.fate = fate
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.fate = nil
+		t.mu.Unlock()
+	}()
+	fail, r := s.call(func(ended func()) (*Failure, Result) {
+		fail, r := fate.Call(ctx, name, c, ended)
+		if r == Refused { // the term ended before c was called
+			ended()
+			r = Abandoned
+		}
+		return fail, r
+	})
+	return fail, r
+}
+
 // commits orders the end of a call's right to change the dictionary (its
 // abandonment) with the changes: a change in progress is complete before
 // the call counts as abandoned, and one that starts later is refused. It
@@ -258,17 +364,17 @@ func callCtx(ctx context.Context, bound time.Duration, name string, c Caller, en
 	if cl.abandon() {
 		return nil, Abandoned
 	}
-	return <-done, Returned
+	f := <-done
+	if cl.wasAbandoned() {
+		return nil, Abandoned // revoked (Fate) before it ended: ended ran
+	}
+	return f, Returned
 }
 
 // CallCtx is [CallCtx] on g's channel, with no bound but ctx: a call
 // that returns before ctx ends allocates only its record. An abandoned
 // call keeps the channel, so that the next call takes a new one.
 func (g *Guard) CallCtx(ctx context.Context, name string, c Caller) (*Failure, Result) {
-	return g.callCtx(ctx, name, c, nil)
-}
-
-func (g *Guard) callCtx(ctx context.Context, name string, c Caller, ended func()) (*Failure, Result) {
 	if ctx.Done() == nil {
 		return g.Call(name, c), Returned
 	}
@@ -281,7 +387,7 @@ func (g *Guard) callCtx(ctx context.Context, name string, c Caller, ended func()
 	owner := goid.ID()
 	go func() {
 		cl.start()
-		run(name, c, owner, *done, endCall(name, cl, ended))
+		run(name, c, owner, *done, endCall(name, cl, nil))
 	}()
 	select {
 	case f := <-*done:
@@ -316,11 +422,6 @@ func (s *Slot) Call(ctx context.Context, bound time.Duration, name string, c Cal
 	return s.call(func(ended func()) (*Failure, Result) {
 		return CallCtx(ctx, bound, name, c, ended)
 	})
-}
-
-// CallGuard is Call, with no bound but ctx, on g's channel.
-func (s *Slot) CallGuard(ctx context.Context, g *Guard, name string, c Caller) (*Failure, Result) {
-	return s.call(func(ended func()) (*Failure, Result) { return g.callCtx(ctx, name, c, ended) })
 }
 
 func (s *Slot) call(f func(ended func()) (*Failure, Result)) (*Failure, Result) {

@@ -33,12 +33,16 @@ own; a hook that waits for something needs a bound of its own.
 
 ### A USDO transfer that ended writes nothing
 
-When the client aborts a transfer or reuses its session, or the server is
-disabled or stopped, while the transfer's decision or write hook runs, the
+When the client aborts a transfer or reuses its session, the server
+aborts the session, or the server is disabled, stopped or reset, while the transfer's decision or write hook runs, the
 value is not written; before, only the answer was dropped. A write hook
 that acts on the application's own state has acted already: apply such
 effects from a watcher (`od.Dictionary.Watch`), which runs for the values
 stored only.
+
+The same holds for an SDO transfer when the server is disabled or
+stopped: it writes nothing and is not answered, also when the server is
+enabled again before the transfer's next message.
 
 ### Handlers that no longer hold their service
 
@@ -47,10 +51,15 @@ a goroutine of their own. A test that checked an event right after the
 transfer waits for it. An `AssignHandler` that calls the LSS master now
 waits for the run to end; use the assignments `AssignAll` returns instead.
 Events a handler does not take are dropped beyond 256, counted
-(`EventsDropped`) and announced (`LostBefore`).
+(`EventsDropped`) and announced (`LostBefore`). A master hands the
+assignments of one `AssignAll` at a time to a handler: while the handler
+of an earlier call still runs, those of the next are only returned and
+counted.
 
 ### Counters
 
+- `EventsDropped` of the SDO and USDO servers does not include the events
+  of ordinary uploads (allowed, completed): add `UploadEventsDropped`.
 - `nmt.SlaveStats.EventsDropped` and `node.Stats.EventsDropped` no longer
   include the events of the NMT command handler: add
   `CommandEventsDropped`.

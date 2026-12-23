@@ -60,8 +60,10 @@ type MasterStats struct {
 	Selections  uint64 `json:"selections"`  // successful switch state selective
 	Activations uint64 `json:"activations"` // activate bit timing requests sent
 	// HandlerAbandoned counts the handlers of [AssignHandler] still
-	// running when [Master.AssignAll] stopped waiting for them, and
-	// EventsDropped the assignments they did not get for that reason.
+	// running when [Master.AssignAll] (or, for one in a Configure
+	// function, [Master.Close]) stopped waiting for them, and
+	// EventsDropped the assignments not handed to a handler: for that
+	// reason, or because the handler of an earlier AssignAll still ran.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 	EventsDropped    uint64 `json:"eventsDropped"`
 }
@@ -155,7 +157,8 @@ type Master struct {
 	seqOwner atomic.Uint64            // goroutine of the sequence that holds seq
 	seqToken atomic.Pointer[seqToken] // marks the context of that sequence
 
-	closing *closing // a pointer: Master stays comparable
+	assign  *assignRun // under mu: the last run of an AssignHandler
+	closing *closing   // a pointer: Master stays comparable
 
 	mu       sync.Mutex
 	state    int // 0 new, 1 started, 2 closed
@@ -216,15 +219,21 @@ func (m *Master) Start() error {
 // Close ends the subscription; a running service fails with
 // canopen.ErrClosed, and so does a service started afterwards. It is
 // safe to call more than once and from several goroutines. The master
-// has no goroutine to wait for.
+// has no goroutine to wait for but the one of an [AssignHandler] given in
+// a Configure function: Close waits at most one second for it.
 func (m *Master) Close() error {
 	m.mu.Lock()
-	sub := m.sub
+	sub, first := m.sub, m.state != 2
+	run := m.assign
 	m.state, m.sub = 2, nil
 	m.mu.Unlock()
 	m.closing.end()
 	if sub != nil {
 		_ = sub.Close()
+	}
+	if first && run != nil && run.nested {
+		run.q.Close(0)
+		m.countAssign(run.q.Stats())
 	}
 	return nil
 }

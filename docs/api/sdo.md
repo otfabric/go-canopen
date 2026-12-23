@@ -382,8 +382,9 @@ type Event struct {
 	SubIndex uint8
 	Code     canopen.AbortCode
 	Err      error
-	// LostBefore is how many events the handler's queue dropped since the
-	// event before this one ([WithEvents]).
+	// LostBefore is how many events were dropped since the event of the
+	// same class (events of ordinary uploads, all others) before this one
+	// ([WithEvents]).
 	LostBefore uint64
 }
 ```
@@ -553,6 +554,9 @@ type Server struct {
 
 	// orders SetEnabled and a stop command (WithResetFence)
 	// the last SetEnabled(true), under enMu
+	// term is ended whenever the server is disabled: a transfer started
+	// before writes nothing and gets no answer after, also when the server
+	// was enabled again.
 
 	// Fence: requests received earlier (Unix ns) are ignored
 	// WithResetFence: a reset of the node was received
@@ -618,7 +622,7 @@ A server started fenced ([WithFenced](#func-withfenced)) subscribes here; a fail
 func (s *Server) SetEnabled(on bool)
 ```
 
-SetEnabled enables (the default) or disables the server. A disabled server ignores requests and drops a transfer in progress without an abort, as a node in the NMT state stopped does. With [WithResetFence](#func-withresetfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
+SetEnabled enables (the default) or disables the server. A disabled server ignores requests and drops a transfer in progress without an abort, as a node in the NMT state stopped does: once SetEnabled(false) returned, that transfer writes nothing, also when its decision or hook still runs (the hook is abandoned, ServerStats.HandlerAbandoned) or the server is enabled again, and the server sends nothing for it. With [WithResetFence](#func-withresetfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
 
 #### func (Server) Start
 
@@ -668,7 +672,7 @@ A decision still running at its deadline goes on on its goroutine (it is counted
 func WithEvents(h func(Event)) ServerOption
 ```
 
-WithEvents makes the server report its \[Event]s to h, in order, on a goroutine of its own: the server does not wait for h, and h cannot delay or change what the server does. At most 256 events wait for h; when the queue is full the oldest is dropped, counted (ServerStats.EventsDropped) and reported in the next event delivered (Event.LostBefore). An event is a report of what happened: the transfer may have ended by the time h runs. A panic or runtime.Goexit in h is logged; h gets a copy. [Server.Close](#func-server-close) waits at most one second for h: a call still running then is abandoned and counted (ServerStats.HandlerAbandoned), and the events still queued are discarded and counted.
+WithEvents makes the server report its \[Event]s to h, in order, on a goroutine of its own: the server does not wait for h, and h cannot delay or change what the server does. At most 256 events wait for h; when the queue is full the oldest is dropped, counted (ServerStats.EventsDropped) and reported in the next event delivered (Event.LostBefore). The events of ordinary uploads (EventDecided that allowed, EventCompleted) wait in 256 places of their own and are counted apart (ServerStats.UploadEventsDropped): a client that polls the server displaces no refusal, abort or download. The order of all is kept. An event is a report of what happened: the transfer may have ended by the time h runs. A panic or runtime.Goexit in h is logged; h gets a copy. [Server.Close](#func-server-close) waits at most one second for h: a call still running then is abandoned and counted (ServerStats.HandlerAbandoned), and the events still queued are discarded and counted.
 
 #### func WithFenced
 
@@ -711,7 +715,7 @@ type ServerStats struct {
 	// HandlerAbandoned counts the calls of the application's code the
 	// server stopped waiting for and left running: decisions of the
 	// Authorizer past their deadline, and decisions, dictionary hooks and
-	// event handlers at Close.
+	// event handlers at Close, and hooks running when the server was disabled.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
 	// Busy counts transfers refused with [canopen.AbortLocalControl]
 	// because four decisions, or four dictionary hooks, the server had
@@ -720,6 +724,10 @@ type ServerStats struct {
 	// EventsDropped counts the events of [WithEvents] dropped because the
 	// handler's queue was full, or discarded by Close.
 	EventsDropped uint64 `json:"eventsDropped"`
+	// UploadEventsDropped counts, apart from EventsDropped, the events of
+	// ordinary uploads (allowed by the Authorizer, completed) dropped or
+	// discarded: they wait in 256 places of their own ([WithEvents]).
+	UploadEventsDropped uint64 `json:"uploadEventsDropped"`
 }
 ```
 
