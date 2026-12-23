@@ -850,7 +850,7 @@ Sessions returns the number of transfers in progress.
 func (s *Server) SetEnabled(on bool)
 ```
 
-SetEnabled enables or disables the server (the node disables it while NMT stopped). A disabled server ignores requests and drops its transfers: once SetEnabled(false) returned, none of them writes the dictionary or is answered, also one whose decision or hook still runs, and also when the server is enabled again (its next message is refused with AbortSession). With [WithStopFence](#func-withstopfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
+SetEnabled enables or disables the server (the node disables it while NMT stopped). A disabled server ignores requests and drops its transfers: once SetEnabled(false) returned, none of them writes the dictionary, also one whose decision or hook still runs, and also when the server is enabled again (its next message is refused with AbortSession). None is answered either, except that an answer already being sent can still go out. With [WithStopFence](#func-withstopfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
 
 #### func (Server) SetNodeID
 
