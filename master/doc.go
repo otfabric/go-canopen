@@ -31,7 +31,10 @@
 // EventStateChange, EventEMCY) is dropped, a node's supervision event
 // replaces the one of the same node and kind still waiting, and the
 // results of the master's own processes are dropped only when their own
-// queue is full; each is counted in [Stats].EventsDropped.
+// queue is full; each is counted in [Stats].EventsDropped and announced
+// in the next event (Event.LostBefore). [WithSecurityHandler] sets a
+// second handler for the security-relevant facts among them, which has a
+// queue and a goroutine of its own.
 //
 // # SDO
 //

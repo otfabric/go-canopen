@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/goid"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
+	"github.com/otfabric/go-canopen/internal/sdoshare"
 	"github.com/otfabric/go-canopen/lss"
 	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/od"
@@ -101,10 +102,12 @@ type Node struct {
 	// server enabled for a state never serves in an older one.
 	svc, serving atomic.Uint32
 
-	mu   sync.Mutex // guards srv, stop, deferred and unhook
-	srv  *sdo.Server
-	stop context.CancelFunc
-	wg   sync.WaitGroup
+	mu  sync.Mutex // guards srv, stop, deferred and unhook
+	srv *sdo.Server
+	// sdoShare is the state of the successive SDO servers' callbacks.
+	sdoShare *sdoshare.State
+	stop     context.CancelFunc
+	wg       sync.WaitGroup
 	// deferred is set while the services wait for a node-ID (started
 	// unconfigured): the reset that applies one starts them.
 	deferred bool
@@ -121,6 +124,7 @@ type Node struct {
 	// storeSem is the reservation of the parameter store: one
 	// transaction at a time (store.go).
 	storeSem       chan struct{}
+	storeSaving    atomic.Bool // the transaction's Save was called and did not succeed (yet)
 	storeBusy      atomic.Uint64
 	storeAbandoned atomic.Uint64
 	storeSkipped   atomic.Uint64
@@ -169,7 +173,7 @@ func New(bus canopen.Bus, d *od.Dictionary, opts ...Option) (*Node, error) {
 	n := &Node{
 		bus: bus, d: d, cfg: newConfig(opts),
 		lost: map[canopen.NodeID]bool{}, pdoErr: map[uint16]map[int]bool{},
-		storeSem: make(chan struct{}, 1),
+		storeSem: make(chan struct{}, 1), sdoShare: sdoshare.New(),
 	}
 	n.svc.Store(uint32(canopen.StateInitialising))
 	n.serving.Store(uint32(canopen.StateInitialising))
@@ -376,6 +380,11 @@ func (n *Node) newServer() (*sdo.Server, error) {
 	// The reset fence: a request that arrives after an NMT reset command
 	// is not answered by this server, which the reset replaces.
 	opts := append([]sdo.ServerOption{sdo.WithLogger(n.log), sdo.WithResetFence(n.slave.NodeID()), sdo.WithFenced()}, n.cfg.sdoOpts...)
+	// What the application's code of an earlier server still does counts
+	// for this one, and the events go on in one queue.
+	if o, ok := sdoshare.Option(n.sdoShare).(sdo.ServerOption); ok {
+		opts = append(opts, o)
+	}
 	srv, err := sdo.NewServer(n.bus, n.d, opts...)
 	if err != nil {
 		return nil, err
@@ -551,7 +560,7 @@ func (n *Node) shutdown() {
 		_ = srv.Close()
 	}
 	n.closeServices()
-	n.q.close()
+	n.q.close(n.sdoShare)
 }
 
 // removeHooks removes the dictionary hooks the node registered.

@@ -55,6 +55,9 @@ type Decision struct {
 	Refused    bool
 	Err        error
 	Code, Spec uint8
+	// LostBefore is how many decisions the handler's queue dropped since
+	// the one before this ([WithDecisionHandler]).
+	LostBefore uint64
 }
 
 // requestIDs numbers the requests of every slave of the process.
@@ -92,34 +95,55 @@ func WithAuthorizer(a Authorizer) SlaveOption { return func(c *slaveConfig) { c.
 
 // WithDecisionHandler calls h with the decision about every
 // configuration service (allowed or refused, with or without an
-// Authorizer), on the slave's goroutine after the service was handled
-// and before its response is sent (h runs on a goroutine of its own
-// while the slave waits, so it must return at once). Nothing is queued
-// or dropped; a panic or runtime.Goexit in h is logged and changes
-// nothing the slave does.
+// Authorizer), in order, on a goroutine of its own: the slave does not
+// wait for h, and h cannot delay a response or change what the slave does.
+// The service was handled by the time h runs. At most 256 decisions wait
+// for h; when the queue is full the oldest is dropped, counted
+// (SlaveStats.EventsDropped) and reported in the next decision delivered
+// (Decision.LostBefore). A panic or runtime.Goexit in h is logged.
+// [Slave.Close] waits at most one second for h: a call still running then
+// is abandoned and counted (SlaveStats.HandlerAbandoned), and the
+// decisions still queued are discarded and counted.
 func WithDecisionHandler(h func(Decision)) SlaveOption {
 	return func(c *slaveConfig) { c.onDecision = h }
 }
 
-// decide asks the Authorizer about req; it returns nil when allowed.
-func (s *Slave) decide(req *Request) error {
+// decisionQueue is how many decisions wait at most for the handler of
+// WithDecisionHandler.
+const decisionQueue = 256
+
+// decide asks the Authorizer about req; it returns no error when allowed,
+// else the error and the codes of the refusal (def: the code of an error
+// that is no *ConfigError).
+func (s *Slave) decide(req *Request, def uint8) (code, spec uint8, err error) {
 	req.ID = requestIDs.Add(1)
 	a := s.cfg.authorize
 	if a == nil {
-		return nil
+		return CodeOK, 0, nil
 	}
-	r := *req
-	err := callback.Decide(s.lc.Context(), s.cfg.log, "lss authorizer", func(ctx context.Context) error { return a(ctx, r) })
-	if err != nil {
-		s.cfg.log.Info("lss service refused", "cs", req.Command, "error", err)
+	r, codes := *req, new([2]uint8)
+	v := callback.Decide(s.lc.Context(), s.cfg.log, "lss authorizer", func(ctx context.Context) error {
+		err := a(ctx, r)
+		if err != nil {
+			codes[0], codes[1] = refusal(err, def) // inspects the application's error
+		}
+		return err
+	}, nil)
+	switch {
+	case v.App:
+		code, spec = codes[0], codes[1]
+	case v.Err != nil:
+		code = def
 	}
-	return err
+	if v.Err != nil {
+		s.cfg.log.Info("lss service refused", "cs", req.Command, "error", v.Err)
+	}
+	return code, spec, v.Err
 }
 
 // decided reports a decision to the decision handler.
 func (s *Slave) decided(req Request, err error, code, spec uint8) {
-	if h := s.cfg.onDecision; h != nil {
-		d := Decision{Request: req, Refused: err != nil, Err: err, Code: code, Spec: spec}
-		s.call("decision handler", func() { h(d) })
+	if s.decisions != nil {
+		s.decisions.Push(Decision{Request: req, Refused: err != nil, Err: err, Code: code, Spec: spec})
 	}
 }

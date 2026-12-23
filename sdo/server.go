@@ -15,7 +15,9 @@ import (
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/goid"
+	"github.com/otfabric/go-canopen/internal/sdoshare"
 	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -36,15 +38,24 @@ type ServerStats struct {
 	Reacks          uint64 `json:"reacks"`          // block acknowledgements repeated
 	Ignored         uint64 `json:"ignored"`         // messages ignored (out of sequence, stale, disabled)
 	SendErrors      uint64 `json:"sendErrors"`      // messages the bus failed to send
-	// HandlerAbandoned counts dictionary hooks and event handlers of the
-	// application Close abandoned.
+	// HandlerAbandoned counts the calls of the application's code the
+	// server stopped waiting for and left running: decisions of the
+	// Authorizer past their deadline, and decisions, dictionary hooks and
+	// event handlers at Close.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	// Busy counts transfers refused with [canopen.AbortLocalControl]
+	// because four decisions, or four dictionary hooks, the server had
+	// abandoned were still running.
+	Busy uint64 `json:"busy"`
+	// EventsDropped counts the events of [WithEvents] dropped because the
+	// handler's queue was full, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
 }
 
 type serverStats struct {
 	requests, uploads, downloads, blocks, switches, bytesUp, bytesDown atomic.Uint64
 	abortsSent, abortsReceived, timeouts, restarts, reacks, ignored    atomic.Uint64
-	sendErrors, abandoned                                              atomic.Uint64
+	sendErrors                                                         atomic.Uint64
 }
 
 // Server is an SDO server (CiA 301 7.2.4): it serves an object dictionary
@@ -56,8 +67,11 @@ type serverStats struct {
 // refusal reaches the client as the dictionary's abort code. Segmented
 // and block downloads are buffered and written once, when complete.
 //
-// The hooks and watchers of the dictionary run on the server's
-// goroutine: while one runs the server answers nothing. A hook may call
+// The server waits for a hook of the dictionary: while one runs it
+// answers nothing. A hook that Close abandoned goes on: in package node,
+// which replaces its server at a reset, at most four run at once, and an
+// access that runs one more is refused with [canopen.AbortLocalControl]
+// until one returned. A hook may call
 // the server's methods and [Server.Close] (see there). A hook or watcher
 // that does not return normally is logged with its stack ("callback did
 // not return normally"), the transfer is aborted with
@@ -70,6 +84,8 @@ type Server struct {
 
 	enabled atomic.Bool
 	st      serverStats
+	share   *sdoshare.State // the slots of the application's code, the events
+	evq     *deliver.Queue[Event]
 
 	enMu      sync.Mutex // orders SetEnabled and a stop command (WithResetFence)
 	enabledAt time.Time  // the last SetEnabled(true), under enMu
@@ -101,7 +117,19 @@ func NewServer(bus canopen.Bus, d *od.Dictionary, opts ...ServerOption) (*Server
 	if err := cfg.check(); err != nil {
 		return nil, err
 	}
-	s := &Server{bus: bus, d: d, cfg: cfg, log: cfg.log}
+	s := &Server{bus: bus, d: d, cfg: cfg, log: cfg.log, share: cfg.share}
+	if s.share == nil {
+		s.share = sdoshare.New()
+	}
+	if h := cfg.events; h != nil {
+		q := s.share.Queue(func() sdoshare.Events {
+			return deliver.New("sdo event handler", eventQueue, cfg.log, func(ev Event, lost uint64) {
+				ev.LostBefore = lost
+				h(ev)
+			})
+		})
+		s.evq, _ = q.(*deliver.Queue[Event])
+	}
 	s.enabled.Store(true)
 	return s, nil
 }
@@ -196,31 +224,38 @@ func (s *Server) listen(ctx context.Context) error {
 }
 
 // Close stops the server and waits for its goroutine. It is safe to call
-// more than once and from several goroutines. A dictionary hook, event
-// handler or Authorizer of the application the server is running is
-// abandoned: it goes on on its own goroutine, the dictionary refuses its
-// writes, and it is counted (ServerStats.HandlerAbandoned), so Close does
-// not wait for it. Called from such a hook it does not wait for the
-// server's goroutine.
+// more than once and from several goroutines. A dictionary hook or a
+// decision of the Authorizer the server is waiting for is abandoned: it
+// goes on on its own goroutine, the dictionary refuses its writes, and it
+// is counted (ServerStats.HandlerAbandoned), so Close does not wait for
+// it. Called from such a hook it does not wait for the server's
+// goroutine. Close waits at most one second for the queued events of
+// [WithEvents]; called from their handler it does not wait.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
 	started, sub := s.started, s.sub
 	s.mu.Unlock()
-	if !started {
-		return nil
+	if started {
+		s.cancel()
+		// Without a subscription (started fenced and never fenced) no
+		// goroutine runs.
+		if sub != nil {
+			_ = sub.Close()
+			if id := goid.ID(); id == 0 || s.runID.Load() != id {
+				<-s.done
+			}
+		}
 	}
-	s.cancel()
-	if sub == nil {
-		// Started fenced and never fenced: no goroutine runs.
-		return nil
-	}
-	_ = sub.Close()
-	if id := goid.ID(); id == 0 || s.runID.Load() != id {
-		<-s.done
+	if s.cfg.share == nil {
+		s.share.Close(0)
 	}
 	return nil
 }
+
+// eventQueue is how many events wait at most for the handler of
+// WithEvents.
+const eventQueue = 256
 
 // Fence makes the server ignore the requests the transport received
 // before now (by the frames' receive timestamps; frames without one are
@@ -277,7 +312,7 @@ func (s *Server) Enabled() bool { return s.enabled.Load() && !s.fenced.Load() }
 
 // Stats returns a snapshot of the counters.
 func (s *Server) Stats() ServerStats {
-	st := &s.st
+	st, q := &s.st, s.share.Stats()
 	return ServerStats{
 		Requests: st.requests.Load(), Uploads: st.uploads.Load(), Downloads: st.downloads.Load(),
 		BlockTransfers: st.blocks.Load(), ProtocolSwitch: st.switches.Load(),
@@ -285,7 +320,9 @@ func (s *Server) Stats() ServerStats {
 		AbortsSent: st.abortsSent.Load(), AbortsReceived: st.abortsReceived.Load(),
 		Timeouts: st.timeouts.Load(), Restarts: st.restarts.Load(), Reacks: st.reacks.Load(),
 		Ignored: st.ignored.Load(), SendErrors: st.sendErrors.Load(),
-		HandlerAbandoned: st.abandoned.Load(),
+		HandlerAbandoned: s.share.Authorizer.Abandoned() + s.share.Hook.Abandoned() + q.Abandoned,
+		Busy:             s.share.Authorizer.Refused() + s.share.Hook.Refused(),
+		EventsDropped:    q.Dropped + q.Discarded,
 	}
 }
 
@@ -294,20 +331,35 @@ func (s *Server) newMachine(ctx context.Context, send func(frame) error) *machin
 		d: s.d, out: send, maxSize: s.cfg.maxSize, blkSize: u8(s.cfg.blkSize),
 		crcOK: s.cfg.crc, st: &s.st, c2s: s.c2s, s2c: s.s2c,
 	}
-	m.guarded(ctx, s.log)
+	m.guarded(ctx, s.log, &s.share.Hook)
 	if a := s.cfg.authorize; a != nil {
 		m.decide = func(req Request) error {
 			dctx, cancel := context.WithTimeout(ctx, s.cfg.timeout)
 			defer cancel()
-			return callback.Decide(dctx, s.log, "sdo authorizer", func(ctx context.Context) error { return a(ctx, req) })
+			j := new(judged)
+			v := s.share.Authorizer.Decide(dctx, s.log, "sdo authorizer", func(ctx context.Context) error {
+				err := a(ctx, req)
+				if err != nil {
+					j.code = refusal(err) // inspects the application's error
+				}
+				return err
+			})
+			switch {
+			case v.App:
+				j.err = v.Err
+				return j
+			case v.Result == callback.Refused:
+				return &judged{code: canopen.AbortLocalControl, err: v.Err}
+			case v.Err == nil && !s.Enabled():
+				// The server was disabled while the decision was made: the
+				// decision was about a node that answered.
+				return fmt.Errorf("%w: the server was disabled meanwhile", canopen.ErrLateDecision)
+			}
+			return v.Err
 		}
 	}
-	if h := s.cfg.events; h != nil {
-		m.event = func(ev Event) {
-			if _, r := callback.DoCtx(ctx, s.log, "sdo event handler", func() { h(ev) }); r == callback.Abandoned {
-				s.st.abandoned.Add(1)
-			}
-		}
+	if q := s.evq; q != nil {
+		m.event = q.Push
 	}
 	return m
 }

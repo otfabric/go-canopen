@@ -3,6 +3,74 @@
 Notes for the releases whose behaviour changes need action from the
 application. RELEASE.md lists every change.
 
+## To v0.12.0
+
+No exported identifier is removed or changed. The changes below are
+changes of behaviour, and no option restores the behaviour before.
+
+### An Authorizer must end with its context
+
+A decision still running at its deadline keeps a place until it returns.
+An SDO server (a node's: all of them, over its resets) has four, and then
+refuses every transfer that needs a decision with abort 0x08000021
+(`sdo.ServerStats.Busy`); a USDO server has `usdo.WithMaxSessions`,
+shared with its dictionary accesses, and then refuses with
+`usdo.AbortBusy`. Pass the context on to whatever the decision waits for:
+
+```go
+sdo.WithAuthorizer(func(ctx context.Context, req sdo.Request) error {
+	select {
+	case err := <-ask(ctx, req):
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+})
+```
+
+Dictionary hooks that a node's reset overtook have four places of their
+own; a hook that waits for something needs a bound of its own.
+
+### A USDO transfer that ended writes nothing
+
+When the client aborts a transfer or reuses its session, or the server is
+disabled or stopped, while the transfer's decision or write hook runs, the
+value is not written; before, only the answer was dropped. A write hook
+that acts on the application's own state has acted already: apply such
+effects from a watcher (`od.Dictionary.Watch`), which runs for the values
+stored only.
+
+### Handlers that no longer hold their service
+
+`sdo.WithEvents`, `lss.WithDecisionHandler` and `lss.AssignHandler` run on
+a goroutine of their own. A test that checked an event right after the
+transfer waits for it. An `AssignHandler` that calls the LSS master now
+waits for the run to end; use the assignments `AssignAll` returns instead.
+Events a handler does not take are dropped beyond 256, counted
+(`EventsDropped`) and announced (`LostBefore`).
+
+### Counters
+
+- `nmt.SlaveStats.EventsDropped` and `node.Stats.EventsDropped` no longer
+  include the events of the NMT command handler: add
+  `CommandEventsDropped`.
+- `node.Stats.SDO.HandlerAbandoned` counts since the node was made, and
+  includes abandoned decisions.
+
+### A failed `Store.Save` is uncertain
+
+The error of `node.SaveParameters` and `RestoreDefaults` wraps
+`node.ErrStoreUncertain` also when `Save` returned an error, with that
+error in the chain: read the store back, or save again. To know that a
+store call still runs, read `node.Stats.StoreAbandoned`, or expect
+`canopen.ErrBusy` from the next transaction.
+
+### Security-relevant events of the master
+
+`master.WithSecurityHandler` gets the identity refusals and the LSS
+assignments on a queue of its own. The handler of `WithEventHandler` still
+gets them too: act on them in one of the two.
+
 ## To v0.11.0
 
 No exported identifier is removed or changed. go-canopen v0.11.0 moved to
@@ -78,7 +146,8 @@ service no longer waits for them.
 - The log handler of `WithLogger` is called on a goroutine of its own
   through a bounded queue (`node.Stats.LogsDropped`).
 
-`sdo.WithEvents` and the `lss` slave's handlers stay synchronous.
+`sdo.WithEvents` and the `lss` slave's handlers stay synchronous (until
+v0.12.0 for `sdo.WithEvents` and `lss.WithDecisionHandler`).
 
 ### The NMT slave's waits are bounded
 

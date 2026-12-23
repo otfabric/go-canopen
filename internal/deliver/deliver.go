@@ -23,13 +23,14 @@
 package deliver
 
 import (
-	"fmt"
+	"context"
 	"log/slog"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/goid"
 )
 
@@ -140,9 +141,12 @@ func (q *Queue[T]) work() {
 
 // call runs the handler. When it calls runtime.Goexit, the deferred
 // function starts the goroutine that takes over the delivery and then
-// reports the failure on the ending one.
+// reports the failure on the ending one. The value of a panic is the
+// application's: formatting it is part of the call (Close abandons it as
+// it does the handler), and a runtime.Goexit in it ends the goroutine too.
 func (q *Queue[T]) call(v T, lost uint64) {
-	returned := false
+	returned, ending := false, true
+	why, stack := "", ""
 	defer func() {
 		q.mu.Lock()
 		q.calling = false
@@ -152,14 +156,18 @@ func (q *Queue[T]) call(v T, lost uint64) {
 			return
 		}
 		q.failed.Add(1)
-		var why any = "runtime.Goexit"
-		r := recover()
-		if r != nil {
-			why = r
-		} else {
+		if ending {
 			go q.work() // this goroutine ends: another takes over
 		}
-		q.log.Error("callback did not return normally", "callback", q.name, "value", fmt.Sprint(why), "stack", string(debug.Stack()))
+		q.log.Error("callback did not return normally", "callback", q.name, "value", why, "stack", stack)
+	}()
+	defer func() {
+		if !returned {
+			r := recover()
+			stack = string(debug.Stack())
+			callback.Describe(r, &why)
+			ending = r == nil
+		}
 	}()
 	q.h(v, lost)
 	returned = true
@@ -175,6 +183,15 @@ func (q *Queue[T]) Close(bound time.Duration) {
 	if bound <= 0 {
 		bound = DefaultCloseTimeout
 	}
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	closeUntil(q, t.C)
+}
+
+// CloseCtx is Close with a wait bounded by ctx only.
+func (q *Queue[T]) CloseCtx(ctx context.Context) { closeUntil(q, ctx.Done()) }
+
+func closeUntil[T, E any](q *Queue[T], end <-chan E) {
 	q.mu.Lock()
 	q.closed = true
 	running, exited := q.running, q.exited
@@ -186,12 +203,10 @@ func (q *Queue[T]) Close(bound time.Duration) {
 	if !running || self {
 		return
 	}
-	t := time.NewTimer(bound)
-	defer t.Stop()
 	select {
 	case <-exited:
 		return
-	case <-t.C:
+	case <-end:
 	}
 	q.mu.Lock()
 	if q.running && !q.cut {

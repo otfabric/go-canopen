@@ -141,14 +141,14 @@ func TestDecide(t *testing.T) {
 		}, func(context.Context) error { return no }, canopen.ErrLateDecision}, // not waited for
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := Decide(tc.ctx(), log, "authorizer", tc.decide)
+			err := Decide(tc.ctx(), log, "authorizer", tc.decide, nil).Err
 			if tc.want == nil && err != nil || tc.want != nil && !errors.Is(err, tc.want) {
 				t.Fatalf("Decide = %v, want %v", err, tc.want)
 			}
 		})
 	}
 	err := Decide(func() context.Context { c, cancel := context.WithCancel(ctx); cancel(); return c }(), log, "a",
-		func(context.Context) error { return nil })
+		func(context.Context) error { return nil }, nil).Err
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("late decision %v does not wrap the context's error", err)
 	}

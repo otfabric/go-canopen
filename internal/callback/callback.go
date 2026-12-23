@@ -34,30 +34,38 @@ const msgFailed = "callback did not return normally"
 // runtime.Goexit.
 const goexit = "runtime.Goexit"
 
+// unformatted is the value a Failure reports when formatting the value the
+// call panicked with did not return normally either.
+const unformatted = "a value that could not be formatted"
+
 // Failure is a call of the application's code that did not return
 // normally, kept to be logged by Report once the caller released its
-// locks.
+// locks. It holds text only: the value of a panic is the application's
+// too (its String or Error method is the application's code), so it is
+// formatted on the goroutine of the call, inside the caller's bounded
+// wait, and never on the goroutine of the service.
 type Failure struct {
-	name  string
-	value any
-	stack string
+	name   string
+	value  string
+	goexit bool
+	stack  string
 }
 
 // Error describes the call, for example
 // "state handler did not return normally: no route".
 func (f *Failure) Error() string {
-	return fmt.Sprintf("%s did not return normally: %v", f.name, f.value)
+	return f.name + " did not return normally: " + f.value
 }
 
 // Goexit reports whether the call ended its goroutine (runtime.Goexit)
 // rather than panicking.
-func (f *Failure) Goexit() bool { return f != nil && f.value == goexit }
+func (f *Failure) Goexit() bool { return f != nil && f.goexit }
 
 // Report logs f to log: the name of the call, what it ended with and its
 // stack. A nil f logs nothing.
 func (f *Failure) Report(log *slog.Logger) {
 	if f != nil {
-		log.Error(msgFailed, "callback", f.name, "value", fmt.Sprint(f.value), "stack", f.stack)
+		log.Error(msgFailed, "callback", f.name, "value", f.value, "stack", f.stack)
 	}
 }
 
@@ -113,32 +121,53 @@ func (g *Guard) Do(log *slog.Logger, name string, c Caller) bool {
 	return fail == nil
 }
 
-// run is the goroutine of a call: it acts for owner while c runs and
-// reports on done how c ended; ended (when not nil) runs before that
-// report.
+// run is the goroutine of a call: it acts for owner while c runs (and
+// while the value it panicked with is formatted) and reports on done how c
+// ended; ended (when not nil) runs before that report.
 func run(name string, c Caller, owner uint64, done chan<- *Failure, ended func()) {
 	var self uint64
 	if owner != 0 {
 		self = goid.ActFor(owner)
 	}
 	returned := false
+	var fail *Failure
+	// Deferred apart from failed, so that the call is reported whatever
+	// the formatting does (a runtime.Goexit in it runs this too).
 	defer func() {
 		goid.Done(self)
 		if ended != nil {
 			ended()
 		}
-		if returned {
-			done <- nil
-			return
+		done <- fail
+	}()
+	defer func() {
+		if !returned {
+			failed(name, recover(), &fail)
 		}
-		var v any = goexit
-		if r := recover(); r != nil {
-			v = r
-		}
-		done <- &Failure{name: name, value: v, stack: string(debug.Stack())}
 	}()
 	c.Call()
 	returned = true
+}
+
+// failed stores in *fail the Failure of a call that ended with r, the
+// recovered value of its panic (nil: runtime.Goexit). Formatting r runs
+// the application's code: *fail holds a complete Failure before it does.
+func failed(name string, r any, fail **Failure) {
+	*fail = &Failure{name: name, goexit: r == nil, stack: string(debug.Stack())}
+	Describe(r, &(*fail).value)
+}
+
+// Describe returns the text of r, a value recovered from a panic of the
+// application's code, and "runtime.Goexit" for nil. It stores the text in
+// *text, which holds a complete text also when formatting r does not
+// return normally.
+func Describe(r any, text *string) {
+	if r == nil {
+		*text = goexit
+		return
+	}
+	*text = unformatted
+	*text = fmt.Sprint(r)
 }
 
 // Do is Try for a caller that holds no lock: a call that does not return
@@ -157,15 +186,25 @@ func DoCall(log *slog.Logger, name string, c Caller) bool {
 // panic. It is for a call inside one that [Try] already runs on a
 // goroutine of its own (one guarded call per PDO, an inline call per
 // mapped object): a runtime.Goexit in f ends that goroutine, which Try
-// reports.
+// reports. The value of the panic is formatted there too.
 func Inline(name string, f func()) (fail *Failure) {
 	defer func() {
 		if r := recover(); r != nil {
-			fail = &Failure{name: name, value: r, stack: string(debug.Stack())}
+			failed(name, r, &fail)
 		}
 	}()
 	f()
 	return nil
+}
+
+// Verdict is what a decision of the application ended with.
+type Verdict struct {
+	Err error // nil: allowed
+	// App reports that Err is the error the decision itself returned,
+	// not one of the library's (a decision that failed, was late or was
+	// not asked).
+	App    bool
+	Result Result
 }
 
 // Decide runs a decision of the application (name names it) with ctx
@@ -176,26 +215,31 @@ func Inline(name string, f func()) (fail *Failure) {
 // error. The wait ends with ctx: a decision still running then is
 // abandoned (it goes on on its own goroutine, and its result is ignored)
 // and refuses with an error wrapping [canopen.ErrLateDecision] and ctx's
-// error.
-func Decide(ctx context.Context, log *slog.Logger, name string, decide func(context.Context) error) error {
-	_, err := DecideAbandoned(ctx, log, name, decide)
-	return err
+// error; ended (when not nil) is called when it returns.
+func Decide(ctx context.Context, log *slog.Logger, name string, decide func(context.Context) error, ended func()) Verdict {
+	return decideWith(ctx, log, name, decide, func(c Caller) (*Failure, Result) { return CallCtx(ctx, 0, name, c, ended) })
 }
 
-// DecideAbandoned is [Decide] that also reports whether the decision was
-// abandoned (still running when ctx ended).
-func DecideAbandoned(ctx context.Context, log *slog.Logger, name string, decide func(context.Context) error) (abandoned bool, _ error) {
+// Decide is [Decide] in the slot: while the slot is full of abandoned
+// decisions that still run, the next one is not asked and refuses with an
+// error wrapping [canopen.ErrBusy].
+func (s *Slot) Decide(ctx context.Context, log *slog.Logger, name string, decide func(context.Context) error) Verdict {
+	return decideWith(ctx, log, name, decide, func(c Caller) (*Failure, Result) { return s.Call(ctx, 0, name, c) })
+}
+
+func decideWith(ctx context.Context, log *slog.Logger, name string, decide func(context.Context) error, call func(Caller) (*Failure, Result)) Verdict {
 	err := canopen.ErrDecisionFailed
-	fail, r := CallCtx(ctx, 0, name, fn(func() { err = decide(ctx) }), nil)
-	if r == Abandoned {
-		return true, fmt.Errorf("%w: no decision before: %w", canopen.ErrLateDecision, ctx.Err())
-	}
-	if fail != nil {
+	fail, r := call(fn(func() { err = decide(ctx) }))
+	switch {
+	case r == Refused:
+		return Verdict{Result: r, Err: fmt.Errorf("%w: earlier decisions still run", canopen.ErrBusy)}
+	case r == Abandoned:
+		return Verdict{Result: r, Err: fmt.Errorf("%w: no decision before: %w", canopen.ErrLateDecision, ctx.Err())}
+	case fail != nil:
 		fail.Report(log)
-		return false, fmt.Errorf("%w: %v", canopen.ErrDecisionFailed, fail)
+		return Verdict{Err: fmt.Errorf("%w: %v", canopen.ErrDecisionFailed, fail)}
+	case err == nil && ctx.Err() != nil:
+		return Verdict{Err: fmt.Errorf("%w: %w", canopen.ErrLateDecision, ctx.Err())}
 	}
-	if err == nil && ctx.Err() != nil {
-		return false, fmt.Errorf("%w: %w", canopen.ErrLateDecision, ctx.Err())
-	}
-	return false, err
+	return Verdict{Err: err, App: err != nil}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/otfabric/go-canbus"
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/internal/lifecycle"
 )
 
@@ -43,6 +44,10 @@ type SlaveStats struct {
 	Stores     uint64 `json:"stores"`     // configurations stored
 	// HandlerAbandoned counts handlers still running when Close returned.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	// EventsDropped counts the decisions the handler of
+	// [WithDecisionHandler] did not get: dropped from its full queue, or
+	// still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
 }
 
 // SlaveOption configures a [Slave].
@@ -144,6 +149,8 @@ type Slave struct {
 	idNext  Command // next expected "identify remote slave" command; 0: none
 	fsPos   Part    // Fastscan position (LSSPos)
 	stats   SlaveStats
+
+	decisions *deliver.Queue[Decision] // WithDecisionHandler
 }
 
 // NewSlave returns the LSS slave of a device with LSS address addr and
@@ -166,6 +173,12 @@ func NewSlave(bus canopen.Bus, addr Address, node canopen.NodeID, opts ...SlaveO
 		s.cfg.log = discard
 	}
 	s.cfg.log = callback.Logger(s.cfg.log)
+	if h := s.cfg.onDecision; h != nil {
+		s.decisions = deliver.New("decision handler", decisionQueue, s.cfg.log, func(d Decision, lost uint64) {
+			d.LostBefore = lost
+			h(d)
+		})
+	}
 	return s, nil
 }
 
@@ -225,9 +238,14 @@ func (s *Slave) send(ctx context.Context, f *canbus.Frame) {
 // once and from several goroutines, and from a handler. A handler still
 // running is abandoned (it goes on on its own goroutine; the request it
 // was to decide gets no response) and counted
-// (SlaveStats.HandlerAbandoned).
+// (SlaveStats.HandlerAbandoned). Close waits at most one second for the
+// queued decisions of [WithDecisionHandler]; called from that handler it
+// does not wait.
 func (s *Slave) Close() error {
 	s.lc.Close()
+	if s.decisions != nil {
+		s.decisions.Close(0)
+	}
 	return nil
 }
 
@@ -246,17 +264,22 @@ func (s *Slave) call(name string, f func()) bool {
 	return fail == nil
 }
 
-// errHandler is the error of a handler that did not return normally: the
-// request is refused with the default code of its service.
-var errHandler = errors.New("lss: the handler did not return normally")
-
-// callErr is call for a handler that returns an error.
-func (s *Slave) callErr(name string, f func() error) error {
-	var err error
-	if !s.call(name, func() { err = f() }) {
-		return errHandler
+// handled is call for a handler that returns an error: it returns the
+// codes the service answers with, CodeOK when the handler accepted. A
+// handler that did not return normally refuses with def, the default code
+// of its service. The error is inspected where the handler ran: its
+// methods are the application's too.
+func (s *Slave) handled(name string, def uint8, f func() error) (code, spec uint8) {
+	out := new([2]uint8)
+	ok := s.call(name, func() {
+		if err := f(); err != nil {
+			out[0], out[1] = refusal(err, def)
+		}
+	})
+	if !ok {
+		return def, 0
 	}
-	return err
+	return out[0], out[1]
 }
 
 // State returns the LSS state.
@@ -300,8 +323,12 @@ func (s *Slave) Address() Address { return s.addr }
 // Stats returns the counters.
 func (s *Slave) Stats() SlaveStats {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.stats
+	st := s.stats
+	s.mu.Unlock()
+	q := s.decisions.Stats()
+	st.EventsDropped = q.Dropped + q.Discarded
+	st.HandlerAbandoned += q.Abandoned
+	return st
 }
 
 // setState changes the state (with s.mu held) and reports whether it
@@ -558,16 +585,14 @@ func (s *Slave) configure(f *canbus.Frame, cs Command) (canbus.Frame, bool) {
 			break
 		}
 		node := canopen.NodeID(f.Data[1])
-		code, spec := CodeOK, uint8(0)
+		var code, spec uint8
 		req := Request{Command: cs, NodeID: node}
 		var derr error
 		if !validNodeID(node) {
 			code = CodeOutOfRange
-		} else if derr = s.decide(&req); derr != nil {
-			code, spec = refusal(derr, CodeOutOfRange)
-		} else if h := s.cfg.nodeID; h != nil {
-			if err := s.callErr("node-ID handler", func() error { return h(node) }); err != nil {
-				code, spec = refusal(err, CodeOutOfRange)
+		} else if code, spec, derr = s.decide(&req, CodeOutOfRange); derr == nil {
+			if h := s.cfg.nodeID; h != nil {
+				code, spec = s.handled("node-ID handler", CodeOutOfRange, func() error { return h(node) })
 			}
 		}
 		if req.ID != 0 {
@@ -589,17 +614,15 @@ func (s *Slave) configure(f *canbus.Frame, cs Command) (canbus.Frame, bool) {
 			break
 		}
 		sel, idx := f.Data[1], BitTiming(f.Data[2])
-		code, spec := CodeOK, uint8(0)
+		var code, spec uint8
 		req := Request{Command: cs, Selector: sel, BitTiming: idx}
 		var derr error
 		switch h := s.cfg.bitRate; {
 		case h == nil, sel == 0 && !idx.Valid():
 			code = CodeOutOfRange
 		default:
-			if derr = s.decide(&req); derr != nil {
-				code, spec = refusal(derr, CodeOutOfRange)
-			} else if err := s.callErr("bit timing handler", func() error { return h(sel, idx) }); err != nil {
-				code, spec = refusal(err, CodeOutOfRange)
+			if code, spec, derr = s.decide(&req, CodeOutOfRange); derr == nil {
+				code, spec = s.handled("bit timing handler", CodeOutOfRange, func() error { return h(sel, idx) })
 			}
 		}
 		if req.ID != 0 {
@@ -621,22 +644,20 @@ func (s *Slave) configure(f *canbus.Frame, cs Command) (canbus.Frame, bool) {
 		delay := time.Duration(binary.LittleEndian.Uint16(f.Data[1:3])) * time.Millisecond
 		s.count(true)
 		req := Request{Command: cs, Delay: delay, Pending: pending}
-		derr := s.decide(&req)
+		_, _, derr := s.decide(&req, CodeOK)
 		s.decided(req, derr, 0, 0)
 		if h := s.cfg.activate; h != nil && derr == nil {
 			s.call("activate handler", func() { h(pending, delay) })
 		}
 		return canbus.Frame{}, false
 	case CmdStore:
-		code, spec := CodeOK, uint8(0)
+		var code, spec uint8
 		req := Request{Command: cs, Pending: pending}
 		var derr error
 		if h := s.cfg.store; h == nil {
 			code = CodeOutOfRange
-		} else if derr = s.decide(&req); derr != nil {
-			code, spec = refusal(derr, CodeStoreFailed)
-		} else if err := s.callErr("store handler", func() error { return h(pending) }); err != nil {
-			code, spec = refusal(err, CodeStoreFailed)
+		} else if code, spec, derr = s.decide(&req, CodeStoreFailed); derr == nil {
+			code, spec = s.handled("store handler", CodeStoreFailed, func() error { return h(pending) })
 		}
 		if req.ID != 0 {
 			s.decided(req, derr, code, spec)

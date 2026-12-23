@@ -127,10 +127,10 @@ var ErrNoStore = errors.New("node: no parameter store")
 ErrNoStore reports a store or restore request on a node without [WithStore](#func-withstore).
 
 ```go
-var ErrStoreUncertain = errors.New("node: the parameter store did not answer in time: outcome unknown")
+var ErrStoreUncertain = errors.New("node: outcome of the parameter store transaction unknown")
 ```
 
-ErrStoreUncertain reports a store transaction that did not end within its bound ([WithStoreTimeouts](#func-withstoretimeouts)): the store's call goes on on its own goroutine, and whether the parameters were saved is not known. Every transaction is refused until that call returns.
+ErrStoreUncertain reports a store transaction after which it is not known whether the parameters were saved: one that did not end within its bound ([WithStoreTimeouts](#func-withstoretimeouts)), whose store call goes on on its own goroutine (every transaction is refused until that call returns), and one whose Save returned an error or did not return normally, which can have replaced the saved values before it failed.
 
 ## Types
 
@@ -165,6 +165,8 @@ type Node struct {
 
 	// guards srv, stop, deferred and unhook
 
+	// sdoShare is the state of the successive SDO servers' callbacks.
+
 	// deferred is set while the services wait for a node-ID (started
 	// unconfigured): the reset that applies one starts them.
 
@@ -173,6 +175,8 @@ type Node struct {
 
 	// storeSem is the reservation of the parameter store: one
 	// transaction at a time (store.go).
+
+	// the transaction's Save was called and did not succeed (yet)
 
 	// removes the dictionary hooks the node registered
 
@@ -331,7 +335,7 @@ SYNCProducer returns the SYNC producer (0x1005), or nil.
 func (n *Node) SaveParameters(group uint8) error
 ```
 
-SaveParameters saves the current values of a group of parameters (the sub-index of 0x1010: [store.All](https://pkg.go.dev/github.com/otfabric/go-canopen/store#All), [store.Communication](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Communication), [store.Application](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Application), [store.Manufacturer](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Manufacturer)) to the store of [WithStore](#func-withstore), as a write of "save" to 0x1010 does. The parameters are the sub-objects with access rw ([store.Parameter](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Parameter)). Values saved earlier for other groups are kept. It fails with an error wrapping [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy) while another store transaction runs, and with one wrapping ErrStoreUncertain when the store does not answer in time ([WithStore](#func-withstore)).
+SaveParameters saves the current values of a group of parameters (the sub-index of 0x1010: [store.All](https://pkg.go.dev/github.com/otfabric/go-canopen/store#All), [store.Communication](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Communication), [store.Application](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Application), [store.Manufacturer](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Manufacturer)) to the store of [WithStore](#func-withstore), as a write of "save" to 0x1010 does. The parameters are the sub-objects with access rw ([store.Parameter](https://pkg.go.dev/github.com/otfabric/go-canopen/store#Parameter)). Values saved earlier for other groups are kept. It fails with an error wrapping [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy) while another store transaction runs, and with one wrapping ErrStoreUncertain when the store does not answer in time or its Save fails: the values may have been saved ([WithStore](#func-withstore)).
 
 #### func (Node) SendTime
 
@@ -598,8 +602,14 @@ type Stats struct {
 	OwnSYNCCoalesced uint64 `json:"ownSyncCoalesced"`
 	// EventsDropped counts events of the application's handlers dropped
 	// because the handler's queue was full, or discarded by Close
-	// ([WithEventQueue]).
+	// ([WithEventQueue]). The events of [WithNMTCommandHandler] are
+	// counted in CommandEventsDropped, those of the SDO, USDO and LSS
+	// servers' handlers in the servers' own counters.
 	EventsDropped uint64 `json:"eventsDropped"`
+	// CommandEventsDropped counts the events of [WithNMTCommandHandler]
+	// (the decisions about NMT commands) dropped because the handler's
+	// queue was full, or discarded by Close.
+	CommandEventsDropped uint64 `json:"commandEventsDropped"`
 	// HandlerAbandoned counts handlers of the application still running
 	// when Close stopped waiting for them.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
@@ -615,7 +625,7 @@ type Stats struct {
 	StoreResetSkipped uint64 `json:"storeResetSkipped"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
-	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)
+	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one); HandlerAbandoned, Busy and EventsDropped since New
 	Heartbeat         nmt.HeartbeatProducerStats `json:"heartbeat"`
 	HeartbeatConsumer nmt.HeartbeatConsumerStats `json:"heartbeatConsumer"`
 	Guard             nmt.GuardStats             `json:"guard"`

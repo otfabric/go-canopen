@@ -59,6 +59,11 @@ type MasterStats struct {
 	Identifies  uint64 `json:"identifies"`  // identify services answered by at least one slave
 	Selections  uint64 `json:"selections"`  // successful switch state selective
 	Activations uint64 `json:"activations"` // activate bit timing requests sent
+	// HandlerAbandoned counts the handlers of [AssignHandler] still
+	// running when [Master.AssignAll] stopped waiting for them, and
+	// EventsDropped the assignments they did not get for that reason.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	EventsDropped    uint64 `json:"eventsDropped"`
 }
 
 // MasterOption configures a [Master].
@@ -133,9 +138,10 @@ func WithFastscanRetries(n int) MasterOption {
 // [Master.InquireAddress]) is serialised as a whole: a service called
 // from another goroutine waits until it has ended, or until its own
 // context ends, so that it cannot change the selection in between. The
-// services a Configure function or an [AssignHandler] calls belong to
-// that service; they run on its goroutine, or with the context it was
-// given. The master keeps one subscription to 0x7E4 between Start and
+// services a Configure function calls belong to that service; they run on
+// its goroutine, or with the context it was given. An [AssignHandler] runs
+// on a goroutine of its own, and the services it calls wait like those of
+// any other caller. The master keeps one subscription to 0x7E4 between Start and
 // Close.
 type Master struct {
 	bus canopen.Bus
@@ -149,11 +155,19 @@ type Master struct {
 	seqOwner atomic.Uint64            // goroutine of the sequence that holds seq
 	seqToken atomic.Pointer[seqToken] // marks the context of that sequence
 
+	closing *closing // a pointer: Master stays comparable
+
 	mu       sync.Mutex
 	state    int // 0 new, 1 started, 2 closed
 	sub      *canbus.Subscription
 	lastSend time.Time
 	stats    MasterStats
+}
+
+// closing holds the context that ends at Close.
+type closing struct {
+	ctx context.Context
+	end context.CancelFunc
 }
 
 // NewMaster returns an LSS master. Options: [WithLogger], [WithTimeout],
@@ -173,6 +187,8 @@ func NewMaster(bus canopen.Bus, opts ...MasterOption) *Master {
 		m.cfg.log = discard
 	}
 	m.cfg.log = callback.Logger(m.cfg.log)
+	m.closing = new(closing)
+	m.closing.ctx, m.closing.end = context.WithCancel(context.Background())
 	return m
 }
 
@@ -206,6 +222,7 @@ func (m *Master) Close() error {
 	sub := m.sub
 	m.state, m.sub = 2, nil
 	m.mu.Unlock()
+	m.closing.end()
 	if sub != nil {
 		_ = sub.Close()
 	}

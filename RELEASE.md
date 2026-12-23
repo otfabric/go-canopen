@@ -5,6 +5,146 @@ it computes the version, tags it and publishes this file's section of
 that version as the release notes. Add the section, headed exactly
 `## vX.Y.Z` and closed by a line `---`, before running it.
 
+## v0.12.0
+
+**Date:** 2026-12-23
+**Previous release:** v0.11.0
+
+### Summary
+
+The application's code that does not return, or returns late, is bounded
+and contained everywhere a peer's request reaches it: the decisions and
+dictionary hooks of the SDO server also over a node's resets, the USDO
+server's decisions, the errors and panic values a callback leaves behind,
+and the handlers of `sdo.WithEvents`, `lss.WithDecisionHandler` and
+`lss.AssignHandler`. A USDO transfer that ended writes nothing any more.
+The security-relevant facts have queues and loss counters of their own.
+Follows otfabric/engineering policy 1.11 (was 1.7). Exported identifiers
+are added, none is removed or changed. A minor release: behaviour
+changes, listed under Breaking. No option restores the behaviour before.
+
+### Breaking
+
+- SDO server: decisions and dictionary hooks that do not return are
+  limited. Before (v0.10.0 to v0.11.0): a decision of
+  `sdo.WithAuthorizer` past its deadline went on on its goroutine and the
+  next transfer asked again, without a limit, and each server a node
+  created at an NMT reset could leave a dictionary hook running. Now: at
+  most four decisions and four hooks run at once, over all the SDO servers
+  of a node; while four run, a transfer that needs another is refused at
+  once with abort 0x08000021 (`canopen.AbortLocalControl`), its
+  `EventDecided` carries an error wrapping `canopen.ErrBusy`, and
+  `ServerStats.Busy` counts it. `ServerStats.HandlerAbandoned` counts
+  abandoned decisions too, and in a node counts since the node was made,
+  not since the last reset. Who notices: an application whose Authorizer
+  does not end with its context, or whose hooks block. Migration: end the
+  decision when its context ends.
+- USDO server: a decision past its deadline keeps its place. Before
+  (v0.10.0 to v0.11.0): it no longer counted among the
+  `usdo.WithMaxSessions` accesses, so more than that many could run. Now:
+  it counts until it returns, and with every place taken a transfer that
+  runs the application's code is refused with `usdo.AbortBusy`. Who
+  notices: an application whose Authorizer does not end with its context.
+  Migration: as above, or a larger `WithMaxSessions`.
+- USDO server: a transfer that ended writes nothing. Before (v0.10.0 to
+  v0.11.0): when the client aborted a transfer or started another with the
+  same session, or the server was disabled (`SetEnabled(false)`, an NMT
+  stop with `usdo.WithStopFence`), while the transfer's decision or write
+  hook ran, only the answer was dropped: the value was still written. Now:
+  the decision's context ends, a hook that has not started is not called,
+  and the dictionary refuses the write. A client's abort of such a
+  transfer is counted (`AbortsReceived`) and reported
+  (`EventAbortReceived`), and `ServerStats.Abandoned` counts the call left
+  running. Who notices: an application that saw the value written after
+  such an end, and one that counts aborts.
+- SDO server: a decision that allows after the server was disabled is
+  late and refuses (`canopen.ErrLateDecision`, abort 0x05040000). Before:
+  the transfer went on. Who notices: a client whose transfer was being
+  decided when the node was stopped.
+- `sdo.WithEvents` and `lss.WithDecisionHandler` deliver through a queue.
+  Before: the service waited for the handler, which could delay every
+  answer. Now: the handler runs on a goroutine of its own, in order, after
+  the fact; 256 events wait at most, the oldest is dropped, counted
+  (`EventsDropped`) and announced (`LostBefore`); `Close` waits for the
+  handler at most one second. Who notices: a handler that relied on the
+  service waiting, and a test that checks an event right after the
+  transfer. Migration: wait for the event.
+- `lss.AssignHandler` runs beside the run of `Master.AssignAll`. Before:
+  on its goroutine, holding the master: a handler that did not return held
+  every other LSS service and `AssignAll` past its context, and the
+  services it called were part of the run. Now: on a goroutine of its own;
+  a service it calls waits until the run ended; `AssignAll` returns when
+  the handler got every assignment, its context ended or the master was
+  closed. Who notices: a handler that calls the LSS master, and one that
+  uses variables of the caller while `AssignAll` runs. Migration: act on
+  the assignments `AssignAll` returns.
+- The losses of the NMT command handler are counted apart. Before:
+  `nmt.SlaveStats.EventsDropped` and `node.Stats.EventsDropped` included
+  them. Now: `CommandEventsDropped` counts them, and `EventsDropped` the
+  other events only. Who notices: a monitor of `EventsDropped`. Migration:
+  read both.
+- A store transaction whose `Save` failed is uncertain. Before: the error
+  of `node.SaveParameters`, `RestoreDefaults` and the LSS store was the
+  store's. Now: it also wraps `node.ErrStoreUncertain`, since `Save` can
+  have replaced the values before it failed; a failed `Load` is not. The
+  text of `ErrStoreUncertain` changed accordingly. The SDO abort is
+  unchanged. Who notices: an application that takes `ErrStoreUncertain`
+  for a store call that still runs. Migration: `Stats().StoreAbandoned`
+  counts those.
+- The value of a panic, and the error a hook, decision or store returns,
+  are formatted and inspected on the callback's goroutine. Before
+  (v0.10.0 to v0.11.0): on the service's, where a `String`, `Error` or
+  `Unwrap` method that did not return held the service and its `Close`.
+  Now: within the callback's bounded wait; one that does not return is
+  abandoned like the callback. A TPDO formats a read hook's error only
+  when the caller of `Transmit` does. Who notices: an application with such a
+  method.
+
+### Added
+
+- `master.WithSecurityHandler`: the security-relevant facts among the
+  master's events (a boot procedure or network boot-up that failed with
+  `ErrIdentity`, a node-ID given by LSS) on a queue and a goroutine of
+  their own, which a blocked `WithEventHandler` handler or a flood of
+  other events does not affect; `Stats.SecurityEventsDropped`.
+- `master.Event.LostBefore`, `sdo.Event.LostBefore`,
+  `lss.Decision.LostBefore`.
+- `sdo.ServerStats.Busy` and `EventsDropped`; `lss.SlaveStats`
+  `EventsDropped`; `lss.MasterStats` `HandlerAbandoned` and
+  `EventsDropped`; `nmt.SlaveStats` and `node.Stats`
+  `CommandEventsDropped`.
+
+### Fixed
+
+- SECURITY.md described the USDO decision as holding every session, the
+  NMT decision as without a deadline and the master's boot and supervision
+  events as not bounded; all three were outdated since v0.9.0 or v0.10.0.
+
+### Tests
+
+- New, each run against v0.11.0's code, where it fails: `sdo`
+  `TestAbandonedDecisionsBounded`, `TestBlockedEventHandlerDelaysNothing`,
+  `TestDecisionAfterDisable`, `TestErrorInspectedInCall`; `usdo`
+  `TestAbandonedDecisionKeepsPlace`, `TestEndedTransferWritesNothing`,
+  `TestAbortOfRunningTransfer`; `node` `TestHooksBoundedAcrossResets`,
+  `TestFailedSaveIsUncertain`; `nmt` `TestPanicValueBounded`; `lss`
+  `TestBlockedDecisionHandlerDelaysNothing`,
+  `TestAssignHandlerHoldsNothing`; `internal/callback`
+  `TestPanicValueFormattedInCall`, `TestPanicValueEndsGoroutine`;
+  `internal/deliver` `TestPanicValue`; `pdo` `TestReadErrorNotFormatted`.
+- New, for the added counters, handler and queues: `sdo` `TestEventLoss`,
+  `TestServerBusy`; `lss` `TestDecisionLoss`, `TestAssignHandlerServices`;
+  `master` `TestSecurityHandlerIndependent`, `TestSecurityHandlerBounded`,
+  `TestSecurityHandlerClosesMaster`, `TestEventLostBefore`; `node`
+  `TestSDOCountersAcrossResets`, `TestNodeCommandEventsCountedApart`;
+  `nmt` `TestCommandEventsCountedApart`; `mpdo`
+  `TestConsumerWhileHandlerBlocks`; `internal/callback` `TestFate`,
+  `TestSlotMax`.
+- `sdo` `TestAuthorizerFailures` waits for the events, which are no longer
+  delivered before the answer.
+
+---
+
 ## v0.11.0
 
 **Date:** 2026-12-05

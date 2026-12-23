@@ -36,9 +36,9 @@ type machine struct {
 	d *od.Dictionary
 	// guard, when set, runs the dictionary accesses, which may call the
 	// application's hooks and watchers (on a goroutine of their own when
-	// they do): it reports whether the access returned normally (else it
-	// fails with AbortGeneral).
-	guard func(callback.Caller) bool
+	// they do): it returns the error of an access that did not return
+	// normally (AbortGeneral) or was not made (AbortLocalControl).
+	guard func(callback.Caller) error
 	acc   *access // the dictionary access in progress; replaced when abandoned
 	g     callback.Guard
 	out   func(frame) error
@@ -400,11 +400,17 @@ type access struct {
 	err   error
 }
 
+// Call accesses the object and keeps the abort code of its error: the
+// error can be a hook's, and inspecting it runs the application's code.
 func (a *access) Call() {
+	var err error
 	if a.write {
-		a.err = a.d.Write(a.index, a.sub, a.data)
+		err = a.d.Write(a.index, a.sub, a.data)
 	} else {
-		a.data, a.err = a.d.Read(a.index, a.sub)
+		a.data, err = a.d.Read(a.index, a.sub)
+	}
+	if err != nil {
+		a.err = abortCodeOf(err)
 	}
 }
 
@@ -414,23 +420,33 @@ func (a *access) Call() {
 // without the hand-off; both are logged on log when they do not return
 // normally. When ctx (the server's: Close) ends while a hook runs, the
 // hook is abandoned: it goes on on its own goroutine, the dictionary
-// refuses its writes, and the access fails.
-func (m *machine) guarded(ctx context.Context, log *slog.Logger) {
-	m.guard = func(c callback.Caller) bool {
+// refuses its writes, and the access fails. While it runs, slot refuses the
+// next access that runs a hook with AbortLocalControl.
+func (m *machine) guarded(ctx context.Context, log *slog.Logger, slot *callback.Slot) {
+	m.guard = func(c callback.Caller) error {
 		if odcode.Runs(m.d, m.index, m.sub, m.acc.write) {
-			fail, r := m.g.CallCtx(ctx, "dictionary hook", c)
-			if r == callback.Abandoned {
-				m.st.abandoned.Add(1)
+			fail, r := slot.CallGuard(ctx, &m.g, "dictionary hook", c)
+			switch r {
+			case callback.Abandoned:
 				m.acc = new(access) // the abandoned goroutine keeps the old one
-				return false
+				return canopen.AbortGeneral
+			case callback.Refused:
+				return canopen.AbortLocalControl
+			case callback.Returned:
 			}
-			fail.Report(log)
-			return fail == nil
+			return failure(fail, log)
 		}
-		fail := callback.Inline("dictionary hook", func() { c.Call() })
-		fail.Report(log)
-		return fail == nil
+		return failure(callback.Inline("dictionary hook", func() { c.Call() }), log)
 	}
+}
+
+// failure logs the failure of an access and returns its error.
+func failure(fail *callback.Failure, log *slog.Logger) error {
+	if fail == nil {
+		return nil
+	}
+	fail.Report(log)
+	return canopen.AbortGeneral
 }
 
 // do runs the access, guarded when the machine has a guard.
@@ -442,8 +458,8 @@ func (m *machine) do(write bool, data []byte) ([]byte, error) {
 	a.d, a.index, a.sub, a.write, a.data, a.err = m.d, m.index, m.sub, write, data, nil
 	if m.guard == nil {
 		a.Call()
-	} else if !m.guard(a) {
-		return nil, canopen.AbortGeneral // a may be the abandoned access: not touched
+	} else if err := m.guard(a); err != nil {
+		return nil, err // a may be the abandoned access: not touched
 	}
 	data, err := a.data, a.err
 	a.data, a.err = nil, nil
@@ -522,7 +538,9 @@ func (m *machine) authorized(data []byte) bool {
 	}
 	err = m.decide(Request{ID: m.id, Op: m.op, Transfer: m.xfer, Index: m.index, SubIndex: m.sub, Data: data, ClientToServer: m.c2s, ServerToClient: m.s2c})
 	var code canopen.AbortCode
-	if err != nil {
+	if j, ok := err.(*judged); ok {
+		code, err = j.code, j.err
+	} else if err != nil {
 		code = refusal(err)
 	}
 	m.emit(EventDecided, code, err)

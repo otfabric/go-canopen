@@ -183,7 +183,7 @@ func (g *manager) broadcastLocked() {
 // network boot-up at its boot-up (Start, and every reset), and the start
 // of the slaves when it enters Operational.
 func (g *manager) onOwnState(sc nmt.StateChange) {
-	g.m.disp.push(Event{Kind: EventStateChange, Node: sc.Node, State: sc.To, Previous: sc.From, Time: sc.Time})
+	g.m.report(Event{Kind: EventStateChange, Node: sc.Node, State: sc.To, Previous: sc.From, Time: sc.Time})
 	switch {
 	case sc.From == canopen.StateInitialising && sc.To == canopen.StatePreOperational:
 		g.startNetwork()
@@ -400,7 +400,7 @@ func (g *manager) bootNetwork(ctx context.Context) error {
 		g.mu.Unlock()
 		if failed != nil {
 			g.m.log.Warn("master: network boot-up halted", "error", failed)
-			g.m.disp.push(Event{Kind: EventNetworkBootFailed, Node: failed.Node, Status: failed.Status, Err: failed})
+			g.m.report(Event{Kind: EventNetworkBootFailed, Node: failed.Node, Status: failed.Status, Err: failed})
 			return failed
 		}
 		if !waiting {
@@ -427,7 +427,7 @@ func (g *manager) bootNetwork(ctx context.Context) error {
 		}
 	}
 	g.m.log.Info("master: mandatory slaves booted")
-	g.m.disp.push(Event{Kind: EventNetworkBootDone, Node: own, State: g.n.State()})
+	g.m.report(Event{Kind: EventNetworkBootDone, Node: own, State: g.n.State()})
 	if startup&StartupNoAutoOperational == 0 {
 		_ = g.n.SetState(canopen.StateOperational)
 	}
@@ -578,11 +578,11 @@ func (g *manager) bootDone(id canopen.NodeID, st canopen.NMTState, status BootSt
 	}
 	if status.OK() {
 		g.m.log.Info("master: slave booted", "node", int(id), "status", status.String())
-		g.m.disp.push(Event{Kind: EventBootDone, Node: id, State: st, Status: status})
+		g.m.report(Event{Kind: EventBootDone, Node: id, State: st, Status: status})
 	} else {
 		be := &BootError{Node: id, Status: status, Err: err}
 		g.m.log.Warn("master: boot slave failed", "error", be)
-		g.m.disp.push(Event{Kind: EventBootFailed, Node: id, State: st, Status: status, Err: be})
+		g.m.report(Event{Kind: EventBootFailed, Node: id, State: st, Status: status, Err: be})
 	}
 	g.mu.Lock()
 	s.reported = true
@@ -935,10 +935,10 @@ func (g *manager) guardNode(id canopen.NodeID, on bool) error {
 func (g *manager) onGuard(ev nmt.GuardEvent) {
 	switch ev.Kind {
 	case nmt.GuardTimeout:
-		g.m.disp.push(Event{Kind: EventGuardingLost, Node: ev.Node, State: ev.State, Time: ev.Time})
+		g.m.report(Event{Kind: EventGuardingLost, Node: ev.Node, State: ev.State, Time: ev.Time})
 		g.nodeError(ev.Node)
 	case nmt.GuardResumed:
-		g.m.disp.push(Event{Kind: EventGuardingResumed, Node: ev.Node, State: ev.State, Time: ev.Time})
+		g.m.report(Event{Kind: EventGuardingResumed, Node: ev.Node, State: ev.State, Time: ev.Time})
 	default: // state changes and boot-ups are seen by the heartbeat consumer
 	}
 }
@@ -984,7 +984,7 @@ func (g *manager) nodeError(id canopen.NodeID) {
 		cancel()
 	}
 	g.m.log.Warn("master: error control event of a slave", "node", int(id), "mandatory", mandatory, "reaction", reaction)
-	g.m.disp.push(Event{Kind: EventNodeError, Node: id, Err: fmt.Errorf("master: error control event of node %d: %s", id, reaction)})
+	g.m.report(Event{Kind: EventNodeError, Node: id, Err: fmt.Errorf("master: error control event of node %d: %s", id, reaction)})
 }
 
 // requestTarget returns the node-ID a sub-index of 0x1F82/0x1F83
@@ -1150,7 +1150,7 @@ func (g *manager) lssRound(ctx context.Context, own canopen.NodeID, used map[can
 		used[id] = true
 		assigned++
 		g.m.log.Info("master: LSS node-ID assigned", "address", a.String(), "node", int(id))
-		g.m.disp.push(Event{Kind: EventLSSAssigned, Node: id, LSS: &lss.Assignment{Address: a, NodeID: id}})
+		g.m.report(Event{Kind: EventLSSAssigned, Node: id, LSS: &lss.Assignment{Address: a, NodeID: id}})
 	}
 	return assigned
 }

@@ -3,6 +3,7 @@
 package master
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -111,6 +112,10 @@ type Event struct {
 	// LSS is the assignment of an EventLSSAssigned.
 	LSS  *lss.Assignment
 	Time time.Time
+	// LostBefore is how many events the handler did not get since the
+	// event before this one: dropped from its full queue, or replaced by
+	// a later one ([WithEventHandler], [WithSecurityHandler]).
+	LostBefore uint64
 }
 
 // String formats the event for logs.
@@ -145,6 +150,58 @@ func lossy(k EventKind) bool {
 	default: // results of the master's processes and timeouts
 	}
 	return false
+}
+
+// securityQueue is how many events wait at most for the handler of
+// WithSecurityHandler.
+const securityQueue = 256
+
+// securityFact reports whether ev is one of the facts WithSecurityHandler
+// reports: a device that is not the expected one, and a node-ID given to a
+// device.
+func securityFact(ev Event) bool {
+	switch ev.Kind {
+	case EventBootFailed, EventNetworkBootFailed:
+		return errors.Is(ev.Err, ErrIdentity)
+	case EventLSSAssigned:
+		return true
+	default:
+	}
+	return false
+}
+
+// report delivers ev to the handlers: a security fact to the security
+// handler too, through a queue of its own.
+func (m *Master) report(ev Event) {
+	if ev.Time.IsZero() {
+		ev.Time = time.Now()
+	}
+	if m.security != nil && securityFact(ev) {
+		m.security.Push(ev)
+	}
+	m.disp.push(ev)
+}
+
+// closeEvents closes the queues of both handlers, in parallel: it waits at
+// most closeTimeout for each.
+func (m *Master) closeEvents() {
+	if m.security == nil {
+		m.disp.close()
+		return
+	}
+	if m.security.Owns() {
+		// The security handler closes the master: its queue ends with it.
+		m.security.Close(closeTimeout)
+		m.disp.close()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.security.Close(closeTimeout)
+	}()
+	m.disp.close()
+	<-done
 }
 
 // supervisionKey names the supervision of one node whose events are
@@ -198,6 +255,7 @@ type dispatcher struct {
 	waiting map[supervisionKey]uint64 // the seq of the supervision event of a key in q
 	seq     uint64
 	dropped uint64
+	told    uint64 // dropped, as the last event delivered reported it
 	stop    bool
 	cut     bool // deliver nothing more: close gave up waiting
 	calling bool // the handler runs
@@ -229,7 +287,9 @@ func (d *dispatcher) run() {
 		var ev Event
 		ok := false
 		if !d.cut {
-			ev, ok = d.nextLocked()
+			if ev, ok = d.nextLocked(); ok {
+				ev.LostBefore, d.told = d.dropped-d.told, d.dropped
+			}
 		}
 		d.calling = ok && d.h != nil
 		d.mu.Unlock()

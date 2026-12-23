@@ -15,6 +15,7 @@ import (
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/emcy"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/deliver"
 	"github.com/otfabric/go-canopen/lss"
 	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/node"
@@ -31,6 +32,7 @@ type Option func(*config)
 type config struct {
 	log      *slog.Logger
 	handler  func(Event)
+	security func(Event)
 	sdoOpts  []sdo.ClientOption
 	scanOpts []sdo.ClientOption
 	parallel int
@@ -83,6 +85,24 @@ func WithLogger(l *slog.Logger) Option {
 // queue is full its oldest event is dropped and counted too.
 func WithEventHandler(h func(Event)) Option {
 	return func(c *config) { c.handler = h }
+}
+
+// WithSecurityHandler sets a second handler, for the security-relevant
+// facts among the events: a boot procedure or network boot-up that failed
+// because the device is not the expected one (EventBootFailed,
+// EventNetworkBootFailed with an Err wrapping [ErrIdentity]), and a
+// node-ID given to a device (EventLSSAssigned). They have a goroutine and
+// a queue of their own, so neither a flood of other events nor an event
+// handler that blocks keeps them from h: at most 256 wait; when the queue
+// is full the oldest is dropped, counted in [Stats].SecurityEventsDropped
+// and reported in the next one delivered (Event.LostBefore). The handler
+// of [WithEventHandler] gets them too, on another goroutine: a function
+// set for both is called concurrently. h may call the master, and
+// [Master.Close], which on another goroutine waits for h at most one
+// second. A handler that does not return normally is logged, and the next
+// fact is delivered.
+func WithSecurityHandler(h func(Event)) Option {
+	return func(c *config) { c.security = h }
 }
 
 // WithEventQueue sets how many bus-driven events (EventBootUp,
@@ -217,9 +237,11 @@ type Master struct {
 	timeP  *timestamp.Producer
 	hbProd *nmt.HeartbeatProducer
 	disp   *dispatcher
-	mgr    *manager // CiA 302 manager of WithDictionary, or nil
-	lssM   *lss.Master
-	usdoC  *usdo.Client // WithFD or WithUSDOClient, or nil
+	// security is the queue of WithSecurityHandler, or nil.
+	security *deliver.Queue[Event]
+	mgr      *manager // CiA 302 manager of WithDictionary, or nil
+	lssM     *lss.Master
+	usdoC    *usdo.Client // WithFD or WithUSDOClient, or nil
 
 	lcMu    sync.Mutex
 	started bool
@@ -266,6 +288,12 @@ func New(bus canopen.Bus, opts ...Option) (*Master, error) {
 	}
 	m.bootCtx, m.stopAll = context.WithCancel(context.Background())
 	m.disp = newDispatcher(c.handler, c.eventQueue, m.log)
+	if h := c.security; h != nil {
+		m.security = deliver.New("security handler", securityQueue, m.log, func(ev Event, lost uint64) {
+			ev.LostBefore = lost
+			h(ev)
+		})
+	}
 	nopts := []nmt.Option{nmt.WithLogger(m.log)}
 	eopts := []emcy.Option{emcy.WithLogger(m.log), emcy.WithHandler(m.onEMCY)}
 	sopts := []syncobj.Option{syncobj.WithLogger(m.log)}
@@ -447,7 +475,7 @@ func (m *Master) Close() error {
 		_ = m.usdoC.Close()
 	}
 	if started {
-		m.disp.close()
+		m.closeEvents()
 	}
 	return nil
 }
@@ -487,7 +515,7 @@ func (m *Master) onHeartbeat(ev nmt.HeartbeatEvent) {
 	default:
 		return
 	}
-	m.disp.push(e)
+	m.report(e)
 	switch {
 	case ev.Kind == nmt.EventBootUp:
 		m.bootUp(ev.Node, ev.Time)
@@ -511,7 +539,7 @@ func (m *Master) goBoot(f func(ctx context.Context)) bool {
 }
 
 func (m *Master) onEMCY(ev emcy.Event) {
-	m.disp.push(Event{Kind: EventEMCY, Node: ev.Node, EMCY: &ev, Time: ev.Time})
+	m.report(Event{Kind: EventEMCY, Node: ev.Node, EMCY: &ev, Time: ev.Time})
 }
 
 // NMT sends an NMT command to a node, or to all nodes with node-ID 0.
@@ -648,6 +676,10 @@ type Stats struct {
 	// events replaced by a later one of the same node and kind
 	// ([WithEventHandler]).
 	EventsDropped uint64 `json:"eventsDropped"`
+	// SecurityEventsDropped counts the facts the handler of
+	// [WithSecurityHandler] did not get: dropped from its full queue, or
+	// still queued when Close gave up.
+	SecurityEventsDropped uint64 `json:"securityEventsDropped"`
 	// HandlerAbandoned counts event handlers still running when Close
 	// returned ([Master.Close]).
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
@@ -660,6 +692,9 @@ func (m *Master) Stats() Stats {
 		SYNC: m.syncP.Stats(), TIME: m.timeP.Stats(), SDO: map[canopen.NodeID]sdo.ClientStats{},
 		LSS: m.lssM.Stats(), EventsDropped: m.disp.droppedEvents(), HandlerAbandoned: m.disp.abandonedHandlers(),
 	}
+	q := m.security.Stats()
+	s.SecurityEventsDropped = q.Dropped + q.Discarded
+	s.HandlerAbandoned += q.Abandoned
 	if m.usdoC != nil {
 		s.USDO = m.usdoC.Stats()
 	}

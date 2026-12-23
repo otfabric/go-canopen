@@ -68,13 +68,19 @@ options unused). A decision that panics or calls `runtime.Goexit`
 refuses (`canopen.ErrDecisionFailed`), one that allows after its context
 ended refuses (`canopen.ErrLateDecision`), and the service goes on; a
 decision that blocks grants nothing and holds what the table says until
-it returns or the service closes.
+its deadline, or until it returns or the service closes where the table
+names none. A decision past its deadline goes on on its goroutine, and
+the number of those is bounded (since v0.12.0 for `sdo` and `usdo`): an
+SDO server, and the servers a node replaces it with at its resets, runs
+at most four, a USDO server `usdo.WithMaxSessions` together with its
+dictionary accesses, the NMT slave one. The next operation is refused at
+once, without asking.
 
 | Decision point | Asked about | Runs on, holds meanwhile | Context ends at | Refusal on the wire | Grants |
 |---|---|---|---|---|---|
-| `sdo.WithAuthorizer` (a node: `node.WithSDOServerOptions`) | every upload before the read and its hooks; every download (expedited, segmented, block) once its data is complete and passed the checks (object exists and is writable, type, size, limits), before the write, its hooks and watchers | a goroutine of its own while the server's goroutine waits: the server answers no request meanwhile; the transfer stays open | the server's timeout (`sdo.WithTimeout`) and `Server.Close` (a node's `Close`, and the renewal of the server at a reset) | the SDO abort of the `canopen.AbortCode` in the error's chain (for example 0x06010000 unsupported access, 0x06010002 read only, 0x08000020 cannot transfer, 0x08000021 local control, 0x08000022 device state), else 0x06010000; a failed decision 0x08000000, a late one 0x05040000 | one transfer |
-| `usdo.WithAuthorizer` (a CANopen FD node: `node.WithUSDOServerOptions`) | as the SDO server, for expedited, segmented and bulk downloads and uploads, also those to a broadcast or group address (each server decides its own) | a goroutine of its own while the server's goroutine waits: no session is served meanwhile | the server's timeout (`usdo.WithTimeout`) and `Server.Close` | the `usdo.AbortCode` in the chain, else the USDO code of a `canopen.AbortCode` (`usdo.FromSDO`), else 0x60 (`AbortTransfer`); failed 0x10, late 0x12 | one transfer |
-| `nmt.WithAuthorizer` (a node: `node.WithNMTAuthorizer`) | start, stop, enter pre-operational, reset node and reset communication addressed to the slave (its node-ID or all nodes), before the state change or reset | a goroutine of its own while the slave's goroutine waits: no other NMT command is executed (they wait in order); heartbeat and the other services go on | `Slave.Close` (a node's `Close`); no deadline | none: NMT has no response, the command is discarded and the master sees only that the state (heartbeat, node guarding) did not change | one command; the state a start grants lasts until the next command, local change or reset |
+| `sdo.WithAuthorizer` (a node: `node.WithSDOServerOptions`) | every upload before the read and its hooks; every download (expedited, segmented, block) once its data is complete and passed the checks (object exists and is writable, type, size, limits), before the write, its hooks and watchers | a goroutine of its own while the server's goroutine waits: the server answers no request meanwhile; the transfer stays open | the server's timeout (`sdo.WithTimeout`) and `Server.Close` (a node's `Close`, and the renewal of the server at a reset) | the SDO abort of the `canopen.AbortCode` in the error's chain (for example 0x06010000 unsupported access, 0x06010002 read only, 0x08000020 cannot transfer, 0x08000021 local control, 0x08000022 device state), else 0x06010000; a failed decision 0x08000000, a late one 0x05040000, one not asked because four still run 0x08000021 | one transfer |
+| `usdo.WithAuthorizer` (a CANopen FD node: `node.WithUSDOServerOptions`) | as the SDO server, for expedited, segmented and bulk downloads and uploads, also those to a broadcast or group address (each server decides its own) | a goroutine of its own, with a place among the `WithMaxSessions` accesses: the server goes on with the other clients and sessions | the server's timeout (`usdo.WithTimeout`), `Server.Close`, and the end of the transfer (the client's abort, a new request of the session, the server disabled or stopped), after which nothing is written whatever is decided | the `usdo.AbortCode` in the chain, else the USDO code of a `canopen.AbortCode` (`usdo.FromSDO`), else 0x60 (`AbortTransfer`); failed 0x10, late 0x12, no place free `AbortBusy`; none when the transfer ended | one transfer |
+| `nmt.WithAuthorizer` (a node: `node.WithNMTAuthorizer`) | start, stop, enter pre-operational, reset node and reset communication addressed to the slave (its node-ID or all nodes), before the state change or reset | a goroutine of its own while the slave's goroutine waits: no other NMT command is executed (they wait in order); heartbeat and the other services go on | the handler timeout (`nmt.WithHandlerTimeout`, default 1 s) and `Slave.Close` (a node's `Close`) | none: NMT has no response, the command is discarded and the master sees only that the state (heartbeat, node guarding) did not change | one command; the state a start grants lasts until the next command, local change or reset |
 | `lss.WithAuthorizer` (a node: `node.WithLSS`) | configure node-ID (after the range check), configure bit timing (after the table check), activate bit timing and store configuration, before their handlers and before the pending settings change | a goroutine of its own while the slave's goroutine waits: no LSS request is answered | `Slave.Close`; no deadline (an LSS master ignores a late response) | the error code of an `*lss.ConfigError` in the chain, else 1 (configure: out of range) or 2 (store failed); activate bit timing has no response, its handler is skipped | one service |
 
 Inputs: `sdo.Request`, `usdo.Request`, `nmt.CommandRequest` and
@@ -136,8 +142,15 @@ report errors instead of panicking. Resource bounds:
 - `master` event delivery bounds the frame-driven events (EMCY, boot-up,
   state change; `WithEventQueue`, default 4096): under a flood with a
   slow handler the oldest are dropped and counted in
-  `Stats().EventsDropped`. Boot results and heartbeat/guarding events are
-  not bounded; their rate is set by protocol round trips and timeouts.
+  `Stats().EventsDropped`. Boot results and heartbeat/guarding events
+  wait in a second queue of the same size (since v0.9.0), and the
+  security-relevant facts also in a third, of 256
+  (`WithSecurityHandler`, since v0.12.0).
+- Application code that does not return: at most four decisions and four
+  dictionary hooks of a node's SDO servers, `usdo.WithMaxSessions`
+  accesses of a USDO server, one call of each NMT slave handler and one
+  parameter store transaction run at once, however many requests or
+  resets a peer sends (since v0.12.0 for the SDO and USDO servers).
 - `sdo` and `usdo` clients and servers refuse transfers above
   `WithMaxSize` (1 MiB by default) before allocating, block transfers
   without a size indication included; a `usdo` peer that only repeats its

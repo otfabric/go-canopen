@@ -95,9 +95,9 @@ func (m *Master) bootUp(node canopen.NodeID, at time.Time) {
 		case superseded:
 			// A new boot-up restarted the procedure.
 		case err != nil:
-			m.disp.push(Event{Kind: EventBootFailed, Node: node, State: m.State(node), Err: err})
+			m.report(Event{Kind: EventBootFailed, Node: node, State: m.State(node), Err: err})
 		default:
-			m.disp.push(Event{Kind: EventBootDone, Node: node, State: m.State(node)})
+			m.report(Event{Kind: EventBootDone, Node: node, State: m.State(node)})
 		}
 	})
 }
