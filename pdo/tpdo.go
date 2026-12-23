@@ -380,7 +380,7 @@ func (t *TPDO) read(m Mapping) (data []byte, busy bool, err error) {
 	if bad >= 0 {
 		t.st.readErrors.Add(1)
 		t.log.Warn("read mapped object", "object", m[bad], "err", err)
-		return nil, false, fmt.Errorf("pdo: TPDO%d: read %s: %w", t.n, m[bad], err)
+		return nil, false, &readError{t.n, m[bad], err}
 	}
 	data, err = pack(m, vals, t.opt.maxBits())
 	if err != nil {
@@ -389,6 +389,18 @@ func (t *TPDO) read(m Mapping) (data []byte, busy bool, err error) {
 	}
 	return data, false, nil
 }
+
+// readError is the error of a mapped object that could not be read. It is
+// formatted when it is read, not when it is made: err can be a read
+// hook's, whose methods are the application's code.
+type readError struct {
+	n   int
+	e   Entry
+	err error
+}
+
+func (e *readError) Error() string { return fmt.Sprintf("pdo: TPDO%d: read %s: %v", e.n, e.e, e.err) }
+func (e *readError) Unwrap() error { return e.err }
 
 // readReserved runs the reads with the reservation held and releases it;
 // it returns the first object that failed (-1: none) and its error. The

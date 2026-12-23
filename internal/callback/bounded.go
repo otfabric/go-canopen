@@ -24,8 +24,9 @@ const (
 	// goes on on its own goroutine, and what it does from then on that
 	// the library would apply is discarded ([Abandoned]).
 	Abandoned
-	// Refused: the code was not called, because an earlier call of the
-	// same Slot was abandoned and still runs.
+	// Refused: the code was not called, because the [Slot] was full of
+	// calls still running, or the [Fate] of the
+	// call was revoked first.
 	Refused
 )
 
@@ -82,6 +83,13 @@ func (c *call) end() bool {
 	return c.abandoned
 }
 
+// wasAbandoned reports whether the call was abandoned before it ended.
+func (c *call) wasAbandoned() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.abandoned
+}
+
 // abandon marks the call abandoned; false when it ended meanwhile.
 func (c *call) abandon() bool {
 	c.mu.Lock()
@@ -89,14 +97,202 @@ func (c *call) abandon() bool {
 	if c.ended {
 		return false
 	}
-	c.abandoned = true
-	if c.raw != 0 {
+	if !c.abandoned && c.raw != 0 {
 		register(c.raw)
+	}
+	c.abandoned = true
+	return true
+}
+
+// Fate tells a call whose result may stop applying while it runs (the
+// transfer it belongs to was aborted, replaced, or its server stopped):
+// [Fate.Revoke] abandons the call from another goroutine, at once.
+type Fate struct {
+	mu      sync.Mutex
+	cl      *call
+	revoked bool
+	cancel  context.CancelFunc
+}
+
+// NewFate returns the fate of one call and the context for it, which ends
+// with ctx and at Revoke. Release frees it.
+func NewFate(ctx context.Context) (context.Context, *Fate) {
+	ctx, cancel := context.WithCancel(ctx)
+	return ctx, &Fate{cancel: cancel}
+}
+
+// Revoke abandons the call: when it returns, a change of the dictionary
+// the call made is complete, and the call makes no other. A call not made
+// yet is refused.
+func (f *Fate) Revoke() {
+	f.mu.Lock()
+	f.revoked = true
+	cl := f.cl
+	f.mu.Unlock()
+	if cl != nil {
+		cl.abandon()
+	}
+	f.cancel()
+}
+
+// Revoked reports whether Revoke was called.
+func (f *Fate) Revoked() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.revoked
+}
+
+// Release ends the context of a call that returned.
+func (f *Fate) Release() { f.cancel() }
+
+// Call is [CallCtx] of the call f belongs to, with no bound but ctx: it is
+// Refused when f was revoked before, and Abandoned when f is revoked while
+// c runs.
+func (f *Fate) Call(ctx context.Context, name string, c Caller, ended func()) (*Failure, Result) {
+	cl := &call{}
+	f.mu.Lock()
+	if f.revoked {
+		f.mu.Unlock()
+		return nil, Refused
+	}
+	f.cl = cl
+	f.mu.Unlock()
+	return callCtx(ctx, 0, name, c, ended, cl)
+}
+
+// Inline runs c on the calling goroutine as the call f belongs to: c runs
+// none of the application's code, but Revoke refuses its changes as it does
+// those of Call. It is Refused when f was revoked before.
+func (f *Fate) Inline(name string, c Caller) (*Failure, Result) {
+	cl := &call{}
+	f.mu.Lock()
+	if f.revoked {
+		f.mu.Unlock()
+		return nil, Refused
+	}
+	f.cl = cl
+	f.mu.Unlock()
+	cl.start()
+	defer cl.end()
+	return Inline(name, c.Call), Returned
+}
+
+// Term is the period in which a server serves: [Term.End] ends it (the
+// server was disabled) and with it the access in progress, and a new one
+// starts. A transfer belongs to the term it started in ([Term.Gen]): an
+// access it makes in a later one is not made. The zero value is ready. It
+// is for a server that makes one access at a time, always from the same
+// goroutine.
+type Term struct {
+	mu   sync.Mutex
+	gen  uint64
+	fate *Fate  // the access in progress on a goroutine of its own
+	cl   *call  // the access in progress on the server's goroutine
+	own  call   // cl's, kept so that such an access allocates nothing
+	raw  uint64 // the server's goroutine
+}
+
+// Gen identifies the current term.
+func (t *Term) Gen() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.gen
+}
+
+// End ends the term: when it returns, a change of the dictionary the
+// access in progress made is complete, and no access of the term makes
+// another.
+func (t *Term) End() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.gen++
+	if t.fate != nil {
+		t.fate.Revoke()
+	}
+	if t.cl != nil {
+		t.cl.abandon()
+	}
+}
+
+// Inline runs c, which runs none of the application's code, on the
+// calling goroutine, as an access of term gen: Refused when that ended.
+func (t *Term) Inline(gen uint64, name string, c Caller) (*Failure, Result) {
+	if t.raw == 0 {
+		t.raw = goid.Raw()
+	}
+	t.mu.Lock()
+	if t.gen != gen {
+		t.mu.Unlock()
+		return nil, Refused
+	}
+	t.own.raw, t.own.abandoned, t.own.ended = t.raw, false, false
+	t.cl = &t.own
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.cl = nil
+		t.own.end()
+		t.mu.Unlock()
+	}()
+	return Inline(name, c.Call), Returned
+}
+
+// Call runs c, the application's code, in the slot s with no bound but
+// ctx and the end of term gen: Abandoned when that ended, before c was
+// called or while it ran.
+func (t *Term) Call(ctx context.Context, gen uint64, s *Slot, name string, c Caller) (*Failure, Result) {
+	ctx, fate := NewFate(ctx)
+	defer fate.Release()
+	t.mu.Lock()
+	if t.gen != gen {
+		t.mu.Unlock()
+		return nil, Abandoned
+	}
+	t.fate = fate
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.fate = nil
+		t.mu.Unlock()
+	}()
+	fail, r := s.call(func(ended func()) (*Failure, Result) {
+		fail, r := fate.Call(ctx, name, c, ended)
+		if r == Refused { // the term ended before c was called
+			ended()
+			r = Abandoned
+		}
+		return fail, r
+	})
+	return fail, r
+}
+
+// commits orders the end of a call's right to change the dictionary (its
+// abandonment) with the changes: a change in progress is complete before
+// the call counts as abandoned, and one that starts later is refused. It
+// is held for the assignment of one value and never while code of the
+// application runs.
+var commits sync.RWMutex
+
+// BeginCommit starts a change of the dictionary on the calling goroutine,
+// to be ended with [EndCommit]. It reports false, with nothing to end,
+// when the goroutine runs an abandoned call ([IsAbandoned]): the change is
+// late and must not be made. Once a call was abandoned ([Fate.Revoke],
+// the end of its context) no change of it follows.
+func BeginCommit() bool {
+	commits.RLock()
+	if IsAbandoned() {
+		commits.RUnlock()
+		return false
 	}
 	return true
 }
 
+// EndCommit ends a change [BeginCommit] allowed.
+func EndCommit() { commits.RUnlock() }
+
 func register(raw uint64) {
+	commits.Lock()
+	defer commits.Unlock()
 	abandoned.Lock()
 	if abandoned.m == nil {
 		abandoned.m = map[uint64]struct{}{}
@@ -138,7 +334,10 @@ func endCall(name string, cl *call, ended func()) func() {
 // normally. An abandoned call goes on on its goroutine, which ends when c
 // returns; ended (when not nil) is called then, from that goroutine.
 func CallCtx(ctx context.Context, bound time.Duration, name string, c Caller, ended func()) (*Failure, Result) {
-	cl := &call{}
+	return callCtx(ctx, bound, name, c, ended, &call{})
+}
+
+func callCtx(ctx context.Context, bound time.Duration, name string, c Caller, ended func(), cl *call) (*Failure, Result) {
 	done := make(chan *Failure, 1)
 	owner := goid.ID()
 	go func() {
@@ -153,6 +352,9 @@ func CallCtx(ctx context.Context, bound time.Duration, name string, c Caller, en
 	}
 	select {
 	case f := <-done:
+		if cl.wasAbandoned() {
+			return nil, Abandoned // revoked (Fate), and returned since
+		}
 		return f, Returned
 	case <-ctx.Done():
 	case <-timeout:
@@ -162,7 +364,11 @@ func CallCtx(ctx context.Context, bound time.Duration, name string, c Caller, en
 	if cl.abandon() {
 		return nil, Abandoned
 	}
-	return <-done, Returned
+	f := <-done
+	if cl.wasAbandoned() {
+		return nil, Abandoned // revoked (Fate) before it ended: ended ran
+	}
+	return f, Returned
 }
 
 // CallCtx is [CallCtx] on g's channel, with no bound but ctx: a call
@@ -198,27 +404,37 @@ func (g *Guard) CallCtx(ctx context.Context, name string, c Caller) (*Failure, R
 }
 
 // Slot runs the calls of one piece of the application's code (an
-// authorizer, a handler) one at a time with a bounded wait, so that a
-// call that does not return in time costs one goroutine and no more: a
-// call made while an abandoned one still runs is refused without calling
-// the code. The zero value is ready.
+// authorizer, a handler) with a bounded wait and a bounded number of them,
+// so that calls that do not return in time cost Max goroutines and no
+// more: a call made while Max others, abandoned ones included, still run is
+// refused without calling the code. The zero value is ready and runs one
+// call at a time.
 type Slot struct {
-	busy      atomic.Bool
+	Max int32 // calls running at once, abandoned ones included; 0: 1
+
+	running   atomic.Int32
 	abandoned atomic.Uint64
 	refused   atomic.Uint64
 }
 
-// Call is CallCtx in the slot: Refused when an abandoned call still runs.
+// Call is CallCtx in the slot: Refused when the slot is full.
 func (s *Slot) Call(ctx context.Context, bound time.Duration, name string, c Caller) (*Failure, Result) {
-	if !s.busy.CompareAndSwap(false, true) {
+	return s.call(func(ended func()) (*Failure, Result) {
+		return CallCtx(ctx, bound, name, c, ended)
+	})
+}
+
+func (s *Slot) call(f func(ended func()) (*Failure, Result)) (*Failure, Result) {
+	if s.running.Add(1) > max(s.Max, 1) {
+		s.running.Add(-1)
 		s.refused.Add(1)
 		return nil, Refused
 	}
-	fail, r := CallCtx(ctx, bound, name, c, func() { s.busy.Store(false) })
+	fail, r := f(func() { s.running.Add(-1) })
 	if r == Abandoned {
 		s.abandoned.Add(1)
 	} else {
-		s.busy.Store(false)
+		s.running.Add(-1)
 	}
 	return fail, r
 }

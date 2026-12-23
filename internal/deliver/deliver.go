@@ -13,6 +13,11 @@
 // started when a value arrives and ends when none is waiting: an idle
 // queue has no goroutine, and Push allocates nothing.
 //
+// A queue made by [NewLanes] has a second lane with a capacity and loss
+// counters of its own ([Queue.PushLow]), so that a flood of ordinary
+// values displaces none of the others. The values of both lanes are
+// delivered in the order they were pushed, by the same goroutine.
+//
 // A handler that panics or calls runtime.Goexit is logged and counted;
 // delivery goes on (after a Goexit, on a goroutine started in place of
 // the one that ended). Close drains what is queued within a bound; past
@@ -23,13 +28,14 @@
 package deliver
 
 import (
-	"fmt"
+	"context"
 	"log/slog"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/goid"
 )
 
@@ -44,6 +50,48 @@ type Stats struct {
 	Discarded uint64 // values still queued when Close gave up or was called from the handler
 	Abandoned uint64 // handlers still running when Close returned
 	Failed    uint64 // handlers that panicked or called runtime.Goexit
+	LowLost   uint64 // values of the low lane dropped or discarded (not in Dropped, Discarded)
+}
+
+// item is a value and its place in the order of both lanes.
+type item[T any] struct {
+	v   T
+	seq uint64
+}
+
+// lane is a ring of values.
+type lane[T any] struct {
+	buf     []item[T]
+	head, n int
+	lost    uint64 // dropped since the last value delivered
+}
+
+// push adds it and reports whether it replaced the oldest value.
+func (l *lane[T]) push(it item[T]) (dropped bool) {
+	if l.n == len(l.buf) {
+		l.pop()
+		l.lost++
+		dropped = true
+	}
+	l.buf[(l.head+l.n)%len(l.buf)] = it
+	l.n++
+	return dropped
+}
+
+func (l *lane[T]) pop() T {
+	it := l.buf[l.head]
+	l.buf[l.head] = item[T]{}
+	l.head = (l.head + 1) % len(l.buf)
+	l.n--
+	return it.v
+}
+
+// clear empties the lane and returns how many values it held.
+func (l *lane[T]) clear() uint64 {
+	n := uint64(l.n)
+	clear(l.buf)
+	l.head, l.n = 0, 0
+	return n
 }
 
 // Queue delivers values of type T to a handler, in order, on a goroutine
@@ -53,17 +101,16 @@ type Queue[T any] struct {
 	log  *slog.Logger
 	h    func(v T, lostBefore uint64)
 
-	mu                                               sync.Mutex
-	buf                                              []T
-	head, n                                          int
-	lost                                             uint64 // dropped since the last value delivered
-	running                                          bool   // a delivery goroutine exists
-	exited                                           chan struct{}
-	worker                                           atomic.Uint64 // raw identifier of the delivery goroutine
-	closed                                           bool
-	cut                                              bool // deliver nothing more: Close gave up or came from the handler
-	calling                                          bool // the handler runs
-	delivered, dropped, discarded, abandoned, failed atomic.Uint64
+	mu                                                        sync.Mutex
+	lane, low                                                 lane[T]
+	seq                                                       uint64
+	running                                                   bool // a delivery goroutine exists
+	exited                                                    chan struct{}
+	worker                                                    atomic.Uint64 // raw identifier of the delivery goroutine
+	closed                                                    bool
+	cut                                                       bool // deliver nothing more: Close gave up or came from the handler
+	calling                                                   bool // the handler runs
+	delivered, dropped, discarded, abandoned, failed, lowLost atomic.Uint64
 }
 
 // New returns a queue of capacity values (at least 1) that calls h. name
@@ -73,29 +120,37 @@ func New[T any](name string, capacity int, log *slog.Logger, h func(v T, lostBef
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Queue[T]{name: name, log: log, h: h, buf: make([]T, max(capacity, 1))}
+	return &Queue[T]{name: name, log: log, h: h, lane: lane[T]{buf: make([]item[T], max(capacity, 1))}}
+}
+
+// NewLanes is New with a second lane of low values.
+func NewLanes[T any](name string, capacity, low int, log *slog.Logger, h func(v T, lostBefore uint64)) *Queue[T] {
+	q := New(name, capacity, log, h)
+	q.low.buf = make([]item[T], max(low, 1))
+	return q
 }
 
 // Push queues v for the handler and returns at once. A full queue drops
 // its oldest value (counted, and announced to the handler with the next
 // value). After Close, v is discarded and counted.
-func (q *Queue[T]) Push(v T) {
+func (q *Queue[T]) Push(v T) { q.push(&q.lane, v, &q.dropped, &q.discarded) }
+
+// PushLow is Push on the low lane of a queue made by [NewLanes]: it drops
+// the oldest value of that lane, counted in Stats.LowLost and announced
+// with the next value of that lane.
+func (q *Queue[T]) PushLow(v T) { q.push(&q.low, v, &q.lowLost, &q.lowLost) }
+
+func (q *Queue[T]) push(l *lane[T], v T, dropped, discarded *atomic.Uint64) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		q.discarded.Add(1)
+		discarded.Add(1)
 		return
 	}
-	if q.n == len(q.buf) {
-		var zero T
-		q.buf[q.head] = zero
-		q.head = (q.head + 1) % len(q.buf)
-		q.n--
-		q.lost++
-		q.dropped.Add(1)
+	q.seq++
+	if l.push(item[T]{v, q.seq}) {
+		dropped.Add(1)
 	}
-	q.buf[(q.head+q.n)%len(q.buf)] = v
-	q.n++
 	start := !q.running
 	if start {
 		q.running = true
@@ -112,17 +167,17 @@ func (q *Queue[T]) Push(v T) {
 func (q *Queue[T]) next() (v T, lost uint64, ok bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.n == 0 || q.cut {
+	if q.lane.n+q.low.n == 0 || q.cut {
 		q.running = false
 		close(q.exited)
 		return v, 0, false
 	}
-	v = q.buf[q.head]
-	var zero T
-	q.buf[q.head] = zero
-	q.head = (q.head + 1) % len(q.buf)
-	q.n--
-	lost, q.lost = q.lost, 0
+	l := &q.lane
+	if l.n == 0 || q.low.n > 0 && q.low.buf[q.low.head].seq < l.buf[l.head].seq {
+		l = &q.low
+	}
+	v = l.pop()
+	lost, l.lost = l.lost, 0
 	q.calling = true
 	return v, lost, true
 }
@@ -140,9 +195,12 @@ func (q *Queue[T]) work() {
 
 // call runs the handler. When it calls runtime.Goexit, the deferred
 // function starts the goroutine that takes over the delivery and then
-// reports the failure on the ending one.
+// reports the failure on the ending one. The value of a panic is the
+// application's: formatting it is part of the call (Close abandons it as
+// it does the handler), and a runtime.Goexit in it ends the goroutine too.
 func (q *Queue[T]) call(v T, lost uint64) {
-	returned := false
+	returned, ending := false, true
+	why, stack := "", ""
 	defer func() {
 		q.mu.Lock()
 		q.calling = false
@@ -152,14 +210,18 @@ func (q *Queue[T]) call(v T, lost uint64) {
 			return
 		}
 		q.failed.Add(1)
-		var why any = "runtime.Goexit"
-		r := recover()
-		if r != nil {
-			why = r
-		} else {
+		if ending {
 			go q.work() // this goroutine ends: another takes over
 		}
-		q.log.Error("callback did not return normally", "callback", q.name, "value", fmt.Sprint(why), "stack", string(debug.Stack()))
+		q.log.Error("callback did not return normally", "callback", q.name, "value", why, "stack", stack)
+	}()
+	defer func() {
+		if !returned {
+			r := recover()
+			stack = string(debug.Stack())
+			callback.Describe(r, &why)
+			ending = r == nil
+		}
 	}()
 	q.h(v, lost)
 	returned = true
@@ -175,6 +237,15 @@ func (q *Queue[T]) Close(bound time.Duration) {
 	if bound <= 0 {
 		bound = DefaultCloseTimeout
 	}
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	closeUntil(q, t.C)
+}
+
+// CloseCtx is Close with a wait bounded by ctx only.
+func (q *Queue[T]) CloseCtx(ctx context.Context) { closeUntil(q, ctx.Done()) }
+
+func closeUntil[T, E any](q *Queue[T], end <-chan E) {
 	q.mu.Lock()
 	q.closed = true
 	running, exited := q.running, q.exited
@@ -186,12 +257,10 @@ func (q *Queue[T]) Close(bound time.Duration) {
 	if !running || self {
 		return
 	}
-	t := time.NewTimer(bound)
-	defer t.Stop()
 	select {
 	case <-exited:
 		return
-	case <-t.C:
+	case <-end:
 	}
 	q.mu.Lock()
 	if q.running && !q.cut {
@@ -207,9 +276,16 @@ func (q *Queue[T]) Close(bound time.Duration) {
 // the handler it runs, if any, returns.
 func (q *Queue[T]) cutLocked() {
 	q.cut = true
-	q.discarded.Add(uint64(q.n))
-	clear(q.buf)
-	q.head, q.n = 0, 0
+	q.discarded.Add(q.lane.clear())
+	q.lowLost.Add(q.low.clear())
+}
+
+// Finish stops the queue without waiting: later values are discarded and
+// counted, the ones queued are still delivered. Close may follow.
+func (q *Queue[T]) Finish() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
 }
 
 // Stats returns the counters (zero for a nil queue).
@@ -218,14 +294,22 @@ func (q *Queue[T]) Stats() Stats {
 		return Stats{}
 	}
 	return Stats{Delivered: q.delivered.Load(), Dropped: q.dropped.Load(), Discarded: q.discarded.Load(),
-		Abandoned: q.abandoned.Load(), Failed: q.failed.Load()}
+		Abandoned: q.abandoned.Load(), Failed: q.failed.Load(), LowLost: q.lowLost.Load()}
 }
 
 // Idle reports whether no value is queued and no handler runs.
 func (q *Queue[T]) Idle() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.n == 0 && !q.calling
+	return q.lane.n+q.low.n == 0 && !q.calling
+}
+
+// Over reports whether the queue was closed ([Queue.Close],
+// [Queue.Finish]) and its goroutine, if any, ended.
+func (q *Queue[T]) Over() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed && !q.running
 }
 
 // Owns reports whether the calling goroutine is the queue's delivery

@@ -133,3 +133,37 @@ func TestRPDOClockBlocksNothing(t *testing.T) {
 	close(g.release)
 	<-done
 }
+
+// blockingError is an error of the application whose text does not
+// return.
+type blockingError struct{ hold chan struct{} }
+
+func (e blockingError) Error() string { <-e.hold; return "read hook" }
+
+// TestReadErrorNotFormatted (C1): the error of a read hook is not
+// formatted on the goroutine that processes the SYNC, whose processing
+// goes on and Close returns.
+func TestReadErrorNotFormatted(t *testing.T) {
+	a, _ := testbus.Pair(t)
+	d := device(t, 5)
+	configure(t, d, true, 1, Config{COBID: 0x185, TransmissionType: 1, Mapping: Mapping{{idxU8, 0, 8}}})
+	hold := make(chan struct{})
+	defer close(hold)
+	d.OnRead(idxU8, 0, func(*od.Variable, []byte) ([]byte, error) { return nil, blockingError{hold} })
+	tp := newTPDO(t, a, d, 1)
+	tp.SetEnabled(true)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tp.OnSyncWindow(0, deadline(t))
+		_ = tp.Close()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the text of a hook's error holds the TPDO")
+	}
+	if st := tp.Stats(); st.ReadErrors != 1 {
+		t.Errorf("%+v, want 1 read error", st)
+	}
+}

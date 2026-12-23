@@ -292,7 +292,9 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   `EventsDropped`, announced with `LostBefore`), and the frames the bus
   dropped before a delivered one are announced the same way. A handler
   that must see every event keeps up (returns at once, and queues the
-  work itself) or sets a larger `WithEventQueue`. Dictionary watchers see
+  work itself) or sets a larger `WithEventQueue` (the 256 of
+  `sdo.WithEvents`, `usdo.WithEvents`, `lss.WithDecisionHandler` and
+  `master.WithSecurityHandler` are fixed). Dictionary watchers see
   the latest value of a sub-object that changed several times before
   they ran (`od.WatcherStats.Coalesced`); an RPDO whose writes wait for a
   slow hook applies the latest PDO (`RPDOStats.Coalesced`).
@@ -306,13 +308,31 @@ expect. Grouped into gaps and follow-ups, with what is not verified:
   `node.WithStoreTimeouts` fails with `node.ErrStoreUncertain`: whether
   the parameters were saved is not known, and every store transaction is
   refused (`ErrBusy`, SDO abort 0800 0021h) until the store's call
-  returns. A reset that cannot load the stored parameters in time goes on
+  returns; `ErrStoreUncertain` also reports a `Save` that failed, since
+  it can have replaced the values first. An SDO server whose Authorizer
+  let four decisions pass their deadline without returning, or a node
+  with four hooks abandoned at its resets still running, refuses the next
+  one with 0800 0021h (`sdo.ServerStats.Busy`); a USDO server counts them
+  as sessions (`AbortBusy`). A reset that cannot load the stored parameters in time goes on
   with the dictionary's values (`node.Stats.StoreResetSkipped`). A clock
   of the application (`pdo.WithClock`, `emcy.WithFDClock`,
   `timestamp.WithClock`) that does not answer within the package's
   `DefaultClockTimeout` is replaced for that call by the system clock
   (PDO) or by time 0 (EMCY), or skips that message (TIME), and is not
   called again until it returned.
+- **A hook is not undone.** A USDO transfer that ends while its access
+  runs (the client aborts it or reuses the session, the server aborts
+  it, or is disabled or stopped), and an SDO transfer whose server is
+  disabled or stopped, writes nothing to the dictionary, but a write hook
+  that already ran, or still runs, has had its own effects. The SDO server
+  handles one message at a time: an abort that arrives while a decision or
+  hook runs is handled after it.
+- **Services from an `lss.AssignHandler` wait.** The handler of
+  `lss.Master.AssignAll` runs while the run goes on, and the services it
+  calls wait until the run ended (since v0.12.0; before, they were part of
+  it and the run waited for them). A master runs the handler of one
+  `AssignAll` at a time; the assignments of another call meanwhile are
+  returned and counted, not handed to its handler.
 - **Callbacks that do not return normally** are stopped and logged
   (`callback did not return normally`, OBSERVABILITY.md) where the
   library calls them on its own goroutines, and in the handler calls of

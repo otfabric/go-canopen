@@ -112,6 +112,16 @@ func refusal(err error) canopen.AbortCode {
 	return canopen.AbortUnsupported
 }
 
+// judged is a refusal with its abort code, found where the decision ran:
+// the error is the application's, and so are its methods.
+type judged struct {
+	code canopen.AbortCode
+	err  error
+}
+
+// Error implements error; a machine takes a judged apart.
+func (j *judged) Error() string { return "refused: " + j.code.Error() }
+
 // EventKind is the kind of an [Event].
 type EventKind uint8
 
@@ -119,7 +129,8 @@ type EventKind uint8
 const (
 	// EventDecided: the Authorizer returned. Code is 0 when it allowed,
 	// else the abort code the server answers with; Err is what it
-	// returned (or [canopen.ErrDecisionFailed], [canopen.ErrLateDecision]).
+	// returned (or wraps [canopen.ErrDecisionFailed],
+	// [canopen.ErrLateDecision] or [canopen.ErrBusy]).
 	// The answer is not sent yet.
 	EventDecided EventKind = iota + 1
 	// EventAbortSent: the server handed an abort to the bus, which
@@ -166,6 +177,17 @@ type Event struct {
 	SubIndex uint8
 	Code     canopen.AbortCode
 	Err      error
+	// LostBefore is how many events were dropped since the event of the
+	// same class (events of ordinary uploads, all others) before this one
+	// ([WithEvents]).
+	LostBefore uint64
+}
+
+// ordinary reports whether the event is of an upload that goes as it
+// should: allowed, or completed. Those wait apart from the refusals, the
+// aborts and the downloads ([WithEvents]).
+func (ev *Event) ordinary() bool {
+	return ev.Op == OpUpload && (ev.Kind == EventCompleted || ev.Kind == EventDecided && ev.Code == 0)
 }
 
 // WithAuthorizer makes the server ask a before every transfer accesses
@@ -193,17 +215,30 @@ type Event struct {
 // ([canopen.ErrDecisionFailed], [canopen.AbortGeneral]) and the server
 // goes on. a may call [Server.Close], which then does not wait for the
 // server's goroutine; the transfer is refused.
+//
+// A decision still running at its deadline goes on on its goroutine (it is
+// counted in ServerStats.HandlerAbandoned). While four such decisions run,
+// a is not asked: a transfer that needs a decision is refused at once with
+// [canopen.AbortLocalControl] (the event's Err wraps [canopen.ErrBusy]) and
+// counted in ServerStats.Busy. a should therefore end with its context.
 func WithAuthorizer(a Authorizer) ServerOption {
 	return serverOption(func(c *config) { c.authorize = a })
 }
 
-// WithEvents makes the server report its [Event]s to h, synchronously
-// on the server's goroutine (h runs on a goroutine of its own while the
-// server waits, so it must return at once). Nothing is queued or
-// dropped. A panic or runtime.Goexit in h is logged and changes nothing
-// the server does; h gets a copy. [Server.Close] does not wait for h: a
-// call still running is abandoned and counted
-// (ServerStats.HandlerAbandoned).
+// WithEvents makes the server report its [Event]s to h, in order, on a
+// goroutine of its own: the server does not wait for h, and h cannot delay
+// or change what the server does. At most 256 events wait for h; when the
+// queue is full the oldest is dropped, counted (ServerStats.EventsDropped)
+// and reported in the next event delivered (Event.LostBefore). The events
+// of ordinary uploads (EventDecided that allowed, EventCompleted) wait in
+// 256 places of their own and are counted apart
+// (ServerStats.UploadEventsDropped): a client that polls the server
+// displaces no refusal, abort or download. The order of all is kept. An event is
+// a report of what happened: the transfer may have ended by the time h
+// runs. A panic or runtime.Goexit in h is logged; h gets a copy.
+// [Server.Close] waits at most one second for h: a call still running then
+// is abandoned and counted (ServerStats.HandlerAbandoned), and the events
+// still queued are discarded and counted.
 func WithEvents(h func(Event)) ServerOption {
 	return serverOption(func(c *config) { c.events = h })
 }

@@ -21,11 +21,13 @@ import (
 // [WithStore].
 var ErrNoStore = errors.New("node: no parameter store")
 
-// ErrStoreUncertain reports a store transaction that did not end within
-// its bound ([WithStoreTimeouts]): the store's call goes on on its own
-// goroutine, and whether the parameters were saved is not known. Every
-// transaction is refused until that call returns.
-var ErrStoreUncertain = errors.New("node: the parameter store did not answer in time: outcome unknown")
+// ErrStoreUncertain reports a store transaction after which it is not
+// known whether the parameters were saved: one that did not end within its
+// bound ([WithStoreTimeouts]), whose store call goes on on its own
+// goroutine (every transaction is refused until that call returns), and
+// one whose Save returned an error or did not return normally, which can
+// have replaced the saved values before it failed.
+var ErrStoreUncertain = errors.New("node: outcome of the parameter store transaction unknown")
 
 // errStoreBusy is the error of a transaction requested while another
 // runs (or an abandoned one still runs).
@@ -37,27 +39,46 @@ var errStoreBusy = fmt.Errorf("node: parameter store in use: %w", canopen.ErrBus
 // its own. A transaction that does not end in time is abandoned: it keeps
 // the reservation until it returns, so that no other transaction runs
 // meanwhile, and the caller gets ErrStoreUncertain. A store call that
-// does not return normally is logged and fails the transaction.
+// does not return normally is logged and fails the transaction. A failure of
+// Save ([Node.storeSave]) wraps ErrStoreUncertain. The store's error is
+// formatted where the store ran: its methods are the application's too.
 func (n *Node) storeTx(name string, wait, bound time.Duration, f func() error) error {
 	if !n.reserveStore(wait) {
 		n.storeBusy.Add(1)
 		return fmt.Errorf("node: %s: %w", name, errStoreBusy)
 	}
+	n.storeSaving.Store(false)
 	var err error
-	fail, r := callback.CallCtx(context.Background(), bound, "store", callback.Func(func() { err = f() }), n.releaseStore)
+	fail, r := callback.CallCtx(context.Background(), bound, "store", callback.Func(func() {
+		if e := f(); e != nil {
+			err = fmt.Errorf("node: %s: %w", name, e)
+		}
+	}), n.releaseStore)
 	if r == callback.Abandoned {
 		n.storeAbandoned.Add(1)
 		n.log.Warn("node: parameter store did not answer in time", "transaction", name, "bound", bound)
-		return fmt.Errorf("node: %s: %w", name, ErrStoreUncertain)
+		return fmt.Errorf("node: %s: no answer within %v: %w", name, bound, ErrStoreUncertain)
 	}
+	saving := n.storeSaving.Load()
 	n.releaseStore()
 	if fail != nil {
 		fail.Report(n.log)
+		if saving {
+			return fmt.Errorf("node: %s: store call did not return normally: %w: %w", name, ErrStoreUncertain, canopen.AbortHardware)
+		}
 		return fmt.Errorf("node: %s: store call did not return normally: %w", name, canopen.AbortHardware)
 	}
-	if err != nil {
-		return fmt.Errorf("node: %s: %w", name, err)
+	return err
+}
+
+// storeSave is the Save of a transaction. A Save that fails can have
+// replaced the values already: its error wraps ErrStoreUncertain.
+func (n *Node) storeSave(entries []cdcf.Entry) error {
+	n.storeSaving.Store(true)
+	if err := n.cfg.store.Save(entries); err != nil {
+		return fmt.Errorf("%w: %w", ErrStoreUncertain, err)
 	}
+	n.storeSaving.Store(false)
 	return nil
 }
 
@@ -192,8 +213,8 @@ func (n *Node) storeHook(sig uint32, do func(uint8) error) od.WriteHook {
 // the sub-objects with access rw ([store.Parameter]). Values saved
 // earlier for other groups are kept. It fails with an error wrapping
 // [canopen.ErrBusy] while another store transaction runs, and with one
-// wrapping [ErrStoreUncertain] when the store does not answer in time
-// ([WithStore]).
+// wrapping [ErrStoreUncertain] when the store does not answer in time or
+// its Save fails: the values may have been saved ([WithStore]).
 func (n *Node) SaveParameters(group uint8) error {
 	s := n.cfg.store
 	if s == nil {
@@ -210,7 +231,7 @@ func (n *Node) SaveParameters(group uint8) error {
 		if err != nil {
 			return err
 		}
-		return s.Save(store.Merge(saved, snap, first, last))
+		return n.storeSave(store.Merge(saved, snap, first, last))
 	}); err != nil {
 		return err
 	}
@@ -236,7 +257,7 @@ func (n *Node) RestoreDefaults(group uint8) error {
 		if err != nil {
 			return err
 		}
-		return s.Save(store.Without(saved, first, last))
+		return n.storeSave(store.Without(saved, first, last))
 	}); err != nil {
 		return err
 	}

@@ -2,6 +2,19 @@
 
 Release notes with details are in [RELEASE.md](RELEASE.md).
 
+## v0.12.0 (2026-12-23)
+
+Behaviour change: application code that does not return, or returns late,
+is bounded and contained wherever a peer's request reaches it. SDO: at
+most four abandoned decisions and four abandoned hooks, over a node's
+resets too, then abort 0x08000021 (`ServerStats.Busy`). USDO: an abandoned
+decision keeps its place among `WithMaxSessions`, and a transfer that
+ended, also because the server was disabled, writes nothing. `sdo.WithEvents`, `lss.WithDecisionHandler` and
+`lss.AssignHandler` no longer hold their service. The losses of NMT
+command events are counted apart (`CommandEventsDropped`); a failed
+`Store.Save` is reported as uncertain. Adds `master.WithSecurityHandler`.
+Migration notes in docs/upgrading.md.
+
 ## v0.10.1 (2026-12-05)
 
 Reliability fixes: an SDO block whose first segment was lost is sent

@@ -18,7 +18,7 @@ Package master is a CANopen network manager (an NMT master with the services a C
 
 #### Events {#hdr-Events}
 
-Everything the master observes is delivered as an [Event](#type-event) to the single handler of [WithEventHandler](#func-witheventhandler): boot-ups, state changes, heartbeat losses and resumptions (of nodes supervised with [Master.Monitor](#func-master-monitor) or a boot configuration), emergency messages and the end of boot procedures. Events are delivered in order, one at a time, on a goroutine of the master's own through a queue, so the handler may use the master (SDO, NMT) without stalling the network services. It may call [Master.Close](#func-master-close), which then does not wait for that goroutine; a handler that does not return normally is logged with its stack, and the next event is delivered. The queues are bounded ([WithEventQueue](#func-witheventqueue)): when the handler does not keep up the oldest bus-driven event (EventBootUp, EventStateChange, EventEMCY) is dropped, a node's supervision event replaces the one of the same node and kind still waiting, and the results of the master's own processes are dropped only when their own queue is full; each is counted in [Stats](#type-stats).EventsDropped.
+Everything the master observes is delivered as an [Event](#type-event) to the single handler of [WithEventHandler](#func-witheventhandler): boot-ups, state changes, heartbeat losses and resumptions (of nodes supervised with [Master.Monitor](#func-master-monitor) or a boot configuration), emergency messages and the end of boot procedures. Events are delivered in order, one at a time, on a goroutine of the master's own through a queue, so the handler may use the master (SDO, NMT) without stalling the network services. It may call [Master.Close](#func-master-close), which then does not wait for that goroutine; a handler that does not return normally is logged with its stack, and the next event is delivered. The queues are bounded ([WithEventQueue](#func-witheventqueue)): when the handler does not keep up the oldest bus-driven event (EventBootUp, EventStateChange, EventEMCY) is dropped, a node's supervision event replaces the one of the same node and kind still waiting, and the results of the master's own processes are dropped only when their own queue is full; each is counted in [Stats](#type-stats).EventsDropped and announced in the next event (Event.LostBefore). [WithSecurityHandler](#func-withsecurityhandler) sets a second handler for the security-relevant facts among them, which has a queue and a goroutine of its own.
 
 #### SDO {#hdr-SDO}
 
@@ -477,6 +477,10 @@ type Event struct {
 	// LSS is the assignment of an EventLSSAssigned.
 	LSS  *lss.Assignment
 	Time time.Time
+	// LostBefore is how many events the handler did not get since the
+	// event before this one: dropped from its full queue, or replaced by
+	// a later one ([WithEventHandler], [WithSecurityHandler]).
+	LostBefore uint64
 }
 ```
 
@@ -575,6 +579,8 @@ String formats the identity in hexadecimal.
 
 ```go
 type Master struct {
+
+	// security is the queue of WithSecurityHandler, or nil.
 
 	// CiA 302 manager of WithDictionary, or nil
 
@@ -1091,6 +1097,14 @@ func WithScanParallelism(n int) Option
 
 WithScanParallelism sets how many nodes [Master.Scan](#func-master-scan) queries at once (default 16).
 
+#### func WithSecurityHandler
+
+```go
+func WithSecurityHandler(h func(Event)) Option
+```
+
+WithSecurityHandler sets a second handler, for the security-relevant facts among the events: a boot procedure or network boot-up that failed because the device is not the expected one (EventBootFailed, EventNetworkBootFailed with an Err wrapping ErrIdentity), and a node-ID given to a device (EventLSSAssigned). They have a goroutine and a queue of their own, so neither a flood of other events nor an event handler that blocks keeps them from h: at most 256 wait; when the queue is full the oldest is dropped, counted in [Stats](#type-stats).SecurityEventsDropped and reported in the next one delivered (Event.LostBefore). The handler of [WithEventHandler](#func-witheventhandler) gets them too, on another goroutine: a function set for both is called concurrently. h may call the master, and [Master.Close](#func-master-close), which on another goroutine waits for h at most one second. A handler that does not return normally is logged, and the next fact is delivered.
+
 #### func WithStoreAfterConfigure
 
 ```go
@@ -1144,6 +1158,10 @@ type Stats struct {
 	// events replaced by a later one of the same node and kind
 	// ([WithEventHandler]).
 	EventsDropped uint64 `json:"eventsDropped"`
+	// SecurityEventsDropped counts the facts the handler of
+	// [WithSecurityHandler] did not get: dropped from its full queue, or
+	// still queued when Close gave up.
+	SecurityEventsDropped uint64 `json:"securityEventsDropped"`
 	// HandlerAbandoned counts event handlers still running when Close
 	// returned ([Master.Close]).
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`

@@ -65,7 +65,7 @@ Switch state global has no answer, so a slave that missed it can stay in the con
 
 #### Concurrency {#hdr-Concurrency}
 
-The master's services run on the caller's goroutine, one at a time; a service made of several (Configure, ConfigureNodeID, AssignAll, InquireAddress) runs as a whole before a service of another goroutine. The slave runs one goroutine between Start and Close; its handlers run on a goroutine of their own while it waits, one call at a time, and must not block for long: no request is answered meanwhile. Close abandons a handler still running (SlaveStats.HandlerAbandoned) and does not wait for it. A handler may call the slave's methods, and Close. A handler that panics or calls runtime.Goexit is logged with its stack, and the slave goes on (a request the handler was to accept is refused). [WithAuthorizer](#func-withauthorizer) decides the configuration services before their handlers.
+The master's services run on the caller's goroutine, one at a time; a service made of several (Configure, ConfigureNodeID, AssignAll, InquireAddress) runs as a whole before a service of another goroutine, those an [AssignHandler](#func-assignhandler) calls included. The slave runs one goroutine between Start and Close; its handlers run on a goroutine of their own while it waits, one call at a time, and must not block for long: no request is answered meanwhile (but the handler of [WithDecisionHandler](#func-withdecisionhandler) is not waited for). Close abandons a handler still running (SlaveStats.HandlerAbandoned) and does not wait for it. A handler may call the slave's methods, and Close. A handler that panics or calls runtime.Goexit is logged with its stack, and the slave goes on (a request the handler was to accept is refused). [WithAuthorizer](#func-withauthorizer) decides the configuration services before their handlers.
 
 ## Constants
 
@@ -231,7 +231,9 @@ AssignFastscan sets the Fastscan options (Max is ignored).
 func AssignHandler(h func(Assignment)) AssignOption
 ```
 
-AssignHandler calls h after each assignment, on the caller's goroutine. A handler that does not return normally is logged, and the run goes on.
+AssignHandler calls h with each assignment as it is made, in order, on a goroutine of its own: the run does not wait for h, and h cannot delay the services on the bus or those of another caller. A service of the master h calls is a service of another caller: it waits for the run to end ([Master.AssignAll](#func-master-assignall)). Before it returns, AssignAll waits until h got every assignment, until its context ends or the master is closed: then h, when it still runs, is left running and counted (MasterStats.HandlerAbandoned), and the assignments it did not get are counted (MasterStats.EventsDropped); AssignAll returns all of them in any case. Inside a [Master.Configure](#func-master-configure) function, which holds the master, AssignAll does not wait for h, which gets the assignments meanwhile; [Master.Close](#func-master-close) then waits for it, at most one second, and counts as AssignAll does.
+
+A master runs the handler of one AssignAll at a time: while one is still running, or has assignments waiting, from another call, h is not called, and the assignments are counted in MasterStats.EventsDropped. A handler that does not return normally is logged, and the run goes on.
 
 #### func AssignMax
 
@@ -405,6 +407,9 @@ type Decision struct {
 	Refused    bool
 	Err        error
 	Code, Spec uint8
+	// LostBefore is how many decisions the handler's queue dropped since
+	// the one before this ([WithDecisionHandler]).
+	LostBefore uint64
 }
 ```
 
@@ -445,12 +450,15 @@ type Master struct {
 	// goroutine of the sequence that holds seq
 	// marks the context of that sequence
 
+	// under mu: the last run of an AssignHandler
+	// a pointer: Master stays comparable
+
 	// 0 new, 1 started, 2 closed
 
 }
 ```
 
-Master is an LSS master (CiA 305). Its services run on the caller's goroutine and are serialised: one service at a time (CiA 305 allows one LSS master per network, and the LSS responses carry nothing that would tell concurrent requests apart). A service made of several ([Master.Configure](#func-master-configure), [Master.ConfigureNodeID](#func-master-configurenodeid), [Master.AssignAll](#func-master-assignall), [Master.InquireAddress](#func-master-inquireaddress)) is serialised as a whole: a service called from another goroutine waits until it has ended, or until its own context ends, so that it cannot change the selection in between. The services a Configure function or an [AssignHandler](#func-assignhandler) calls belong to that service; they run on its goroutine, or with the context it was given. The master keeps one subscription to 0x7E4 between Start and Close.
+Master is an LSS master (CiA 305). Its services run on the caller's goroutine and are serialised: one service at a time (CiA 305 allows one LSS master per network, and the LSS responses carry nothing that would tell concurrent requests apart). A service made of several ([Master.Configure](#func-master-configure), [Master.ConfigureNodeID](#func-master-configurenodeid), [Master.AssignAll](#func-master-assignall), [Master.InquireAddress](#func-master-inquireaddress)) is serialised as a whole: a service called from another goroutine waits until it has ended, or until its own context ends, so that it cannot change the selection in between. The services a Configure function calls belong to that service; they run on its goroutine, or with the context it was given. An [AssignHandler](#func-assignhandler) runs on a goroutine of its own, and the services it calls wait like those of any other caller. The master keeps one subscription to 0x7E4 between Start and Close.
 
 #### func NewMaster
 
@@ -480,7 +488,7 @@ A device that keeps answering Fastscan with a pending node-ID (Lely lely-core's 
 
 A node-ID is never offered twice: once a configure node-ID request is sent, the node-ID counts as used even when no confirmation arrives (the call then fails with an [\*AssignError](#type-assignerror) naming it). Before each identification the master switches every slave to waiting and checks with "inquire node-ID" that none stayed in the configuration state, and again when the acknowledgement of the selection is lost; after it, it inquires the whole address and requires answers from the identified device only. An answer lost on the bus cannot be told from no answer, so these checks do not exclude two slaves in the configuration state on a link that loses frames (LIMITATIONS.md). The assignments made are returned also when an error ends the run.
 
-AssignAll is one sequence: from its first frame to its last no service called from another goroutine runs (it waits).
+AssignAll is one sequence: from its first frame to its last no service called from another goroutine runs (it waits). The wait for the [AssignHandler](#func-assignhandler) is not part of it.
 
 #### func (Master) Close
 
@@ -488,7 +496,7 @@ AssignAll is one sequence: from its first frame to its last no service called fr
 func (m *Master) Close() error
 ```
 
-Close ends the subscription; a running service fails with canopen.ErrClosed, and so does a service started afterwards. It is safe to call more than once and from several goroutines. The master has no goroutine to wait for.
+Close ends the subscription; a running service fails with canopen.ErrClosed, and so does a service started afterwards. It is safe to call more than once and from several goroutines. The master has no goroutine to wait for but the one of an [AssignHandler](#func-assignhandler) given in a Configure function: Close waits at most one second for it.
 
 #### func (Master) Configure
 
@@ -705,6 +713,13 @@ type MasterStats struct {
 	Identifies  uint64 `json:"identifies"`  // identify services answered by at least one slave
 	Selections  uint64 `json:"selections"`  // successful switch state selective
 	Activations uint64 `json:"activations"` // activate bit timing requests sent
+	// HandlerAbandoned counts the handlers of [AssignHandler] still
+	// running when [Master.AssignAll] (or, for one in a Configure
+	// function, [Master.Close]) stopped waiting for them, and
+	// EventsDropped the assignments not handed to a handler: for that
+	// reason, or because the handler of an earlier AssignAll still ran.
+	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	EventsDropped    uint64 `json:"eventsDropped"`
 }
 ```
 
@@ -788,6 +803,8 @@ type Slave struct {
 	// next expected "identify remote slave" command; 0: none
 	// Fastscan position (LSSPos)
 
+	// WithDecisionHandler
+
 }
 ```
 
@@ -815,7 +832,7 @@ Address returns the slave's LSS address.
 func (s *Slave) Close() error
 ```
 
-Close stops the slave and waits for it. It is safe to call more than once and from several goroutines, and from a handler. A handler still running is abandoned (it goes on on its own goroutine; the request it was to decide gets no response) and counted (SlaveStats.HandlerAbandoned).
+Close stops the slave and waits for it. It is safe to call more than once and from several goroutines, and from a handler. A handler still running is abandoned (it goes on on its own goroutine; the request it was to decide gets no response) and counted (SlaveStats.HandlerAbandoned). Close waits at most one second for the queued decisions of [WithDecisionHandler](#func-withdecisionhandler); called from that handler it does not wait.
 
 #### func (Slave) NodeID
 
@@ -909,7 +926,7 @@ WithBitTimingHandler calls h when the master configures bit timing parameters (t
 func WithDecisionHandler(h func(Decision)) SlaveOption
 ```
 
-WithDecisionHandler calls h with the decision about every configuration service (allowed or refused, with or without an Authorizer), on the slave's goroutine after the service was handled and before its response is sent (h runs on a goroutine of its own while the slave waits, so it must return at once). Nothing is queued or dropped; a panic or runtime.Goexit in h is logged and changes nothing the slave does.
+WithDecisionHandler calls h with the decision about every configuration service (allowed or refused, with or without an Authorizer), in order, on a goroutine of its own: the slave does not wait for h, and h cannot delay a response or change what the slave does. The service was handled by the time h runs. At most 256 decisions wait for h; when the queue is full the oldest is dropped, counted (SlaveStats.EventsDropped) and reported in the next decision delivered (Decision.LostBefore). A panic or runtime.Goexit in h is logged. [Slave.Close](#func-slave-close) waits at most one second for h: a call still running then is abandoned and counted (SlaveStats.HandlerAbandoned), and the decisions still queued are discarded and counted.
 
 #### func WithNodeIDHandler
 
@@ -967,6 +984,10 @@ type SlaveStats struct {
 	Stores     uint64 `json:"stores"`     // configurations stored
 	// HandlerAbandoned counts handlers still running when Close returned.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	// EventsDropped counts the decisions the handler of
+	// [WithDecisionHandler] did not get: dropped from its full queue, or
+	// still queued when Close gave up.
+	EventsDropped uint64 `json:"eventsDropped"`
 }
 ```
 

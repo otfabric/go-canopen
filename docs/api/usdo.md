@@ -51,7 +51,7 @@ Remote (routed, 81h..FEh) services: their layout (network-IDs) is not public; a 
 
 [Server](#type-server) and [Client](#type-client) follow the conventions of the other services: constructor with options ([WithLogger](#func-withlogger) ...), Start (subscribes before it returns), Close, Stats. A server runs one goroutine and any number of sessions (up to [WithMaxSessions](#func-withmaxsessions)); a client runs one dispatcher goroutine and transfers on the callers' goroutines.
 
-A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)); the client node-ID of a request is the one its CAN-ID claims. The Authorizer and the dictionary's hooks run on a goroutine per access, at most [WithMaxSessions](#func-withmaxsessions) at a time (one more is refused with AbortBusy): a hook that blocks holds up its own transfer only, and the server answers the others meanwhile.
+A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)); the client node-ID of a request is the one its CAN-ID claims. The Authorizer and the dictionary's hooks run on a goroutine per access, at most [WithMaxSessions](#func-withmaxsessions) at a time (one more is refused with AbortBusy): a hook that blocks holds up its own transfer only, and the server answers the others meanwhile. An access that the server stopped waiting for keeps its place until it returned, and one whose transfer ended writes nothing.
 
 ## Constants
 
@@ -491,8 +491,9 @@ type Event struct {
 	SubIndex uint8
 	Code     AbortCode
 	Err      error
-	// LostBefore is how many events the handler's queue dropped since the
-	// event before this one ([WithEvents]).
+	// LostBefore is how many events were dropped since the event of the
+	// same class (events of ordinary uploads, all others) before this one
+	// ([WithEvents]).
 	LostBefore uint64
 }
 ```
@@ -511,7 +512,9 @@ EventKind is the kind of an [Event](#type-event).
 const (
 	// EventDecided: the Authorizer returned. Code is 0 when it allowed,
 	// else the abort code the server answers with; Err is what it
-	// returned. The answer is not sent yet.
+	// returned (or wraps canopen.ErrDecisionFailed or
+	// canopen.ErrLateDecision). The answer is not sent yet, and none is
+	// when the transfer ended meanwhile.
 	EventDecided EventKind = iota + 1
 	// EventAbortSent: the server handed an abort to the bus (a refusal,
 	// a protocol error, a limit, a timeout); Err, when set, is the error
@@ -633,7 +636,9 @@ WithAuthorizer makes a [Server](#type-server) ask a before every transfer access
 
 a is supplemental: it runs after the checks CiA 1301 and the dictionary make and can only refuse what they allow. It grants one transfer.
 
-a runs on the goroutine of the transfer's access (see [Server](#type-server)): the server goes on answering the other clients and sessions. Its context ends at the server's timeout ([WithTimeout](#func-withtimeout)) and at [Server.Close](#func-server-close). A decision that allows after that refuses (canopen.ErrLateDecision, answered with AbortTimeout); one that panics or calls runtime.Goexit refuses (canopen.ErrDecisionFailed, AbortUnknown) and the server goes on. Only a Server uses it: [NewClient](#func-newclient) fails with it.
+a runs on the goroutine of the transfer's access (see [Server](#type-server)): the server goes on answering the other clients and sessions. Its context ends at the server's timeout ([WithTimeout](#func-withtimeout)) and at [Server.Close](#func-server-close). A decision that allows after that refuses (canopen.ErrLateDecision, answered with AbortTimeout); one that panics or calls runtime.Goexit refuses (canopen.ErrDecisionFailed, AbortUnknown) and the server goes on.
+
+The end of the transfer (the client's abort, a new request of the session, the server disabled: [Server.SetEnabled](#func-server-setenabled), [WithStopFence](#func-withstopfence)) ends a's context too: whatever a decides then, nothing is written, and the client gets no answer. A decision still running when its context ended goes on on its goroutine and keeps its place among the [WithMaxSessions](#func-withmaxsessions) accesses until it returns: with every place taken, transfers that run the application's code are refused with AbortBusy. Only a Server uses it: [NewClient](#func-newclient) fails with it.
 
 #### func WithBRS
 
@@ -649,7 +654,7 @@ WithBRS sends the frames with bit rate switching (both sides; default off, which
 func WithEvents(h func(Event)) Option
 ```
 
-WithEvents makes a [Server](#type-server) report its \[Event]s to h, in order, on a goroutine of its own: the server does not wait for h. At most 256 events wait for h; when the queue is full the oldest is dropped, counted (ServerStats.EventsDropped) and reported in the next event delivered (Event.LostBefore). A panic or runtime.Goexit in h is logged and changes nothing the server does. Only a Server uses it: [NewClient](#func-newclient) fails with it.
+WithEvents makes a [Server](#type-server) report its \[Event]s to h, in order, on a goroutine of its own: the server does not wait for h. At most 256 events wait for h; when the queue is full the oldest is dropped, counted (ServerStats.EventsDropped) and reported in the next event delivered (Event.LostBefore). The events of ordinary uploads (EventDecided that allowed, EventCompleted) wait in 256 places of their own and are counted apart (ServerStats.UploadEventsDropped): a client that polls the server displaces no refusal, abort or download. The order of all is kept. A panic or runtime.Goexit in h is logged and changes nothing the server does. Only a Server uses it: [NewClient](#func-newclient) fails with it.
 
 #### func WithGroups
 
@@ -776,9 +781,15 @@ type Server struct {
 	// cur is the transfer the message being handled belongs to (for the
 	// events of its aborts); only the service goroutine uses it.
 
+	// curGen is the generation that message was taken in; only the service
+	// goroutine uses it.
+
 	// The accesses running on goroutines of their own (job): the latest
-	// one of each session (inflight, by generation), how many run, and
-	// their results. Only the service goroutine uses inflight and jobs.
+	// one of each session (inflight, under jobMu, which SetEnabled takes
+	// too), how many run (slot), and their results.
+
+	// under jobMu: counts the times the server was disabled; an older transfer has ended
+	// under jobMu: sessions of gen
 
 	// the result replay takes up (finish)
 
@@ -791,7 +802,7 @@ Server is a USDO server (CiA 1301): it serves an object dictionary to every USDO
 
 Remote accesses go through [od.Dictionary.Read](https://pkg.go.dev/github.com/otfabric/go-canopen/od#Dictionary.Read) and [od.Dictionary.Write](https://pkg.go.dev/github.com/otfabric/go-canopen/od#Dictionary.Write), so access rights, limits and hooks apply; a refusal reaches the client as the USDO abort code of the dictionary's SDO abort code ([FromSDO](#func-fromsdo)). Downloads of more than MaxExpedited bytes are buffered and written once, when complete.
 
-A transfer whose access runs the application's code (a hook of the object, the Authorizer) runs that access on a goroutine of its own, so that the server goes on answering the other clients and sessions; at most [WithMaxSessions](#func-withmaxsessions) such accesses run at once, and one more is refused with AbortBusy. An access without application code runs on the server's goroutine. A hook may call the server's methods and [Server.Close](#func-server-close) (see there). A hook that does not return normally is logged with its stack ("callback did not return normally"), the transfer is aborted, and the server goes on. The dictionary's watchers run on its own goroutine (od.Watcher).
+A transfer whose access runs the application's code (a hook of the object, the Authorizer) runs that access on a goroutine of its own, so that the server goes on answering the other clients and sessions; at most [WithMaxSessions](#func-withmaxsessions) such accesses run at once, those the server stopped waiting for included, and one more is refused with AbortBusy. An access whose transfer ends first (the client aborts it or starts a new one with the session, the server aborts the session for another message of it, or is disabled) writes nothing any more; what a hook did before cannot be undone. An access without application code runs on the server's goroutine. A hook may call the server's methods and [Server.Close](#func-server-close) (see there). A hook that does not return normally is logged with its stack ("callback did not return normally"), the transfer is aborted, and the server goes on. The dictionary's watchers run on its own goroutine (od.Watcher).
 
 #### func NewServer
 
@@ -839,7 +850,7 @@ Sessions returns the number of transfers in progress.
 func (s *Server) SetEnabled(on bool)
 ```
 
-SetEnabled enables or disables the server (the node disables it while NMT stopped). A disabled server ignores requests and drops its transfers. With [WithStopFence](#func-withstopfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
+SetEnabled enables or disables the server (the node disables it while NMT stopped). A disabled server ignores requests and drops its transfers: once SetEnabled(false) returned, none of them writes the dictionary, also one whose decision or hook still runs, and also when the server is enabled again (its next message is refused with AbortSession). None is answered either, except that an answer already being sent can still go out. With [WithStopFence](#func-withstopfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
 
 #### func (Server) SetNodeID
 
@@ -885,12 +896,19 @@ type ServerStats struct {
 	Remote          uint64 `json:"remote"`          // remote (routed) requests ignored: not supported
 	Ignored         uint64 `json:"ignored"`         // messages ignored: malformed, from no valid node, while disabled
 	SendErrors      uint64 `json:"sendErrors"`      // responses the bus failed to send
-	// Abandoned counts the dictionary accesses (hooks, watchers) and
-	// decisions Close did not wait for.
+	// Abandoned counts the calls of the application's code the server
+	// stopped waiting for and left running: decisions past their deadline,
+	// and decisions, dictionary accesses (hooks) and event handlers
+	// overtaken by Close, by the end of their transfer (a client's abort,
+	// a new request of the session) or by the server being disabled.
 	Abandoned uint64 `json:"abandoned"`
 	// EventsDropped counts the events of [WithEvents] dropped because the
 	// handler's queue was full, or discarded by Close.
 	EventsDropped uint64 `json:"eventsDropped"`
+	// UploadEventsDropped counts, apart from EventsDropped, the events of
+	// ordinary uploads (allowed by the Authorizer, completed) dropped or
+	// discarded: they wait in 256 places of their own ([WithEvents]).
+	UploadEventsDropped uint64 `json:"uploadEventsDropped"`
 }
 ```
 

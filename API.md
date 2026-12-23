@@ -73,7 +73,7 @@ Conventions shared by every package:
 | `NewServer(bus, d, opts...)` | Server for a dictionary (COB-IDs from 0x1200 or defaults); `SetEnabled`, `COBIDs` |
 | Options | `WithTimeout`, `WithLogger`, `WithCOBIDs`, `WithBlockSize`, `WithCRC`, `WithMaxSize` (both); `WithBlockMode` (`BlockNever`, `BlockAlways`, `BlockAuto`), `WithBlockThreshold`, `WithProtocolSwitch`, `WithRetries` (client); `WithResetFence` (server: no answer after an NMT reset or stop command, used by `node`); `WithFenced` (server: silent until `Fence`), `Server.Fence` (ignore requests received earlier, by receive timestamp) |
 | `WithAuthorizer(a)`, `Authorizer`, `Request` (server) | The decision point of every transfer: `Request` holds the ID, operation, transfer type, object, the complete data of a download and the COB-IDs; refused with the `canopen.AbortCode` of the error |
-| `WithEvents(h)`, `Event`, `EventKind` (server) | The facts of every transfer: decided, abort sent, abort received, completed |
+| `WithEvents(h)`, `Event`, `EventKind` (server) | The facts of every transfer: decided, abort sent, abort received, completed; queued (256, and 256 for the events of ordinary uploads), `Event.LostBefore` |
 | `CRC16` | The block transfer CRC (CRC-16-CCITT) |
 | `ClientStats`, `ServerStats` | Counters |
 
@@ -133,7 +133,7 @@ Conventions shared by every package:
 
 | Type / function | Purpose |
 |-----------------|---------|
-| `New(bus, opts...)`, `Start`, `Close` | The manager; `WithEventHandler`, `WithLogger`, `WithSDOOptions`, `WithScanOptions`, `WithScanParallelism`, `WithHeartbeat`, `WithDictionary` (CiA 302 manager), `WithBootTiming`, `WithStoreAfterConfigure`, `WithFD` (CANopen FD, USDO for every procedure), `WithUSDOClient`, `WithLSSOptions`, `WithLSSBoot` (LSS step of the network boot-up) |
+| `New(bus, opts...)`, `Start`, `Close` | The manager; `WithEventHandler`, `WithSecurityHandler` (identity refusals and LSS assignments, on a queue of their own; since v0.12.0), `WithEventQueue`, `WithLogger`, `WithSDOOptions`, `WithScanOptions`, `WithScanParallelism`, `WithHeartbeat`, `WithDictionary` (CiA 302 manager), `WithBootTiming`, `WithStoreAfterConfigure`, `WithFD` (CANopen FD, USDO for every procedure), `WithUSDOClient`, `WithLSSOptions`, `WithLSSBoot` (LSS step of the network boot-up) |
 | `NMT`, `StartNode`, `StopNode`, `PreOperational`, `ResetNode`, `ResetCommunication` | NMT commands |
 | `Monitor`, `State`, `Status`, `Nodes`, `WaitState`, `WaitBootUp`, `LastEMCY` | Supervision |
 | `SDO(node)`, `USDO()`, `LSS()` | The node's cached `*sdo.Client`; the master's `*usdo.Client`; the master's `*lss.Master` |
@@ -152,7 +152,7 @@ Conventions shared by every package:
 | Type / function | Purpose |
 |-----------------|---------|
 | `NewMaster(bus, opts...)` | `SwitchStateGlobal`, `SwitchStateSelective`, `Configure(ctx, addr, fn)`, `ConfigureNodeID`, `SetNodeID`, `SetBitTiming`, `SetBitTimingTable`, `ActivateBitTiming`, `Store`, `Inquire`, `InquireAddress`, `InquireNodeID`, `Identify`, `IdentifyNonConfigured`, `Fastscan`, `FastscanSelect`, `AssignAll` (`AssignAvoid`, `AssignMax`, `AssignStore`, `AssignFastscan`, `AssignHandler`); `WithTimeout`, `WithRetries`, `WithInhibit`, `WithFastscanTimeout`, `WithFastscanRetries` |
-| `NewSlave(bus, addr, node, opts...)` | LSS state machine of a device; `WithNodeIDHandler`, `WithResetHandler`, `WithBitTimingHandler`, `WithActivateHandler`, `WithStoreHandler`, `WithStateHandler`, `WithAuthorizer` (`Authorizer`, `Request`: the decision point of the configuration services), `WithDecisionHandler` (`Decision`); `SetNodeID`, `Pending`, `State` |
+| `NewSlave(bus, addr, node, opts...)` | LSS state machine of a device; `WithNodeIDHandler`, `WithResetHandler`, `WithBitTimingHandler`, `WithActivateHandler`, `WithStoreHandler`, `WithStateHandler`, `WithAuthorizer` (`Authorizer`, `Request`: the decision point of the configuration services), `WithDecisionHandler` (`Decision`, queued: 256, `Decision.LostBefore`); `SetNodeID`, `Pending`, `State` |
 | `Address`, `AddressFromDictionary`, `Part`, `BitTiming`, `BitTimingFor`, `Settings`, `Command`, `Unconfigured` | The model |
 
 ## `mpdo`

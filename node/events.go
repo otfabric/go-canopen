@@ -5,6 +5,7 @@ package node
 import (
 	"github.com/otfabric/go-canopen/cia402"
 	"github.com/otfabric/go-canopen/internal/deliver"
+	"github.com/otfabric/go-canopen/internal/sdoshare"
 	"github.com/otfabric/go-canopen/nmt"
 	"github.com/otfabric/go-canopen/timestamp"
 )
@@ -80,7 +81,9 @@ func newAppQueues(c *config, dc *cia402.DriveConfig) appQueues {
 	return q
 }
 
-// stats returns the sums of the queues' counters.
+// stats returns the sums of the counters of the queues of ordinary
+// events; the command queue, which holds the decisions about NMT commands,
+// counts its losses apart (Stats.CommandEventsDropped).
 func (q *appQueues) stats() deliver.Stats {
 	var s deliver.Stats
 	add := func(x deliver.Stats) {
@@ -94,13 +97,13 @@ func (q *appQueues) stats() deliver.Stats {
 	add(q.state.Stats())
 	add(q.hb.Stats())
 	add(q.tm.Stats())
-	add(q.cmd.Stats())
 	add(q.drive.Stats())
 	return s
 }
 
 // close closes the queues: each waits at most
-// deliver.DefaultCloseTimeout for its handler, in parallel.
-func (q *appQueues) close() {
-	deliver.CloseAll(0, q.state, q.hb, q.tm, q.cmd, q.drive)
+// deliver.DefaultCloseTimeout for its handler, in parallel with the queue
+// of the SDO servers' events.
+func (q *appQueues) close(sdoEvents *sdoshare.State) {
+	deliver.CloseAll(0, q.state, q.hb, q.tm, q.cmd, q.drive, sdoEvents)
 }

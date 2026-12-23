@@ -79,10 +79,12 @@ type SlaveStats struct {
 	// HandlersSkipped counts the calls of those not made because an
 	// earlier call of the same one was still running.
 	HandlersSkipped uint64 `json:"handlersSkipped"`
-	// EventsDropped counts the events the state and command handlers
-	// did not get: dropped from a full queue, or still queued when Close
-	// gave up.
+	// EventsDropped counts the events the state handler did not get:
+	// dropped from a full queue, or still queued when Close gave up.
 	EventsDropped uint64 `json:"eventsDropped"`
+	// CommandEventsDropped is EventsDropped for the command handler
+	// ([WithCommandHandler]), which reports the decisions about commands.
+	CommandEventsDropped uint64 `json:"commandEventsDropped"`
 	// HandlerAbandoned counts state and command handler calls still
 	// running when Close returned.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
@@ -556,7 +558,8 @@ func (s *Slave) Stats() SlaveStats {
 	st := s.stats
 	s.mu.Unlock()
 	a, b := s.notesState.stats(), s.notesCmd.stats()
-	st.EventsDropped = a.Dropped + a.Discarded + b.Dropped + b.Discarded
+	st.EventsDropped = a.Dropped + a.Discarded
+	st.CommandEventsDropped = b.Dropped + b.Discarded
 	st.HandlerAbandoned = a.Abandoned + b.Abandoned
 	return st
 }

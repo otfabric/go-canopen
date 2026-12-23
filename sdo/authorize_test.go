@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-canopen"
+	"github.com/otfabric/go-canopen/internal/callback"
 	"github.com/otfabric/go-canopen/internal/testbus"
 	"github.com/otfabric/go-canopen/od"
 )
@@ -354,7 +355,7 @@ func TestAuthorizerFailures(t *testing.T) {
 		}),
 	}, WithTimeout(time.Second))
 	ctx := ctxT(t)
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		mode int32
 		code canopen.AbortCode
 		err  error
@@ -365,8 +366,10 @@ func TestAuthorizerFailures(t *testing.T) {
 		if err := c.WriteUint8(ctx, idxU8, 0, 4); err != nil {
 			t.Fatalf("mode %d: the server did not go on: %v", tc.mode, err)
 		}
+		// The events are delivered on a goroutine of their own.
+		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(evs) >= 2*(i+1) })
 		mu.Lock()
-		if n := len(evs); n < 2 || !errors.Is(evs[n-2].Err, tc.err) {
+		if !errors.Is(evs[2*i].Err, tc.err) {
 			t.Errorf("mode %d: decisions %+v", tc.mode, evs)
 		}
 		mu.Unlock()
@@ -479,7 +482,7 @@ func TestUnsetPathAllocations(t *testing.T) {
 	d := testDict(t)
 	m, r := newMachine(d, 1<<16, 16)
 	log := slog.New(slog.DiscardHandler)
-	m.guarded(context.Background(), log)
+	m.guarded(context.Background(), log, new(callback.Slot), new(callback.Term))
 	up := muxFrame(ccsInitiateUpload<<5, idxU8, 0, 0)
 	down := muxFrame(ccsInitiateDownload<<5|3<<2|3, idxU8, 0, 5)
 	r.out = make([]frame, 0, 4)

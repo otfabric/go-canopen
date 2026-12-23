@@ -111,7 +111,7 @@ func (n *Node) storeLSS(set lss.Settings) error {
 		if set.BitTimingSet {
 			out = append(out, cdcf.Entry{Index: lssStoreIndex, SubIndex: lssStoreTiming, Data: []byte{set.Selector, byte(set.BitTiming)}})
 		}
-		return s.Save(out)
+		return n.storeSave(out)
 	}); err != nil {
 		return err
 	}

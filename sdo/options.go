@@ -9,6 +9,7 @@ import (
 
 	"github.com/otfabric/go-canopen"
 	"github.com/otfabric/go-canopen/internal/callback"
+	"github.com/otfabric/go-canopen/internal/sdoshare"
 )
 
 // Defaults.
@@ -66,10 +67,11 @@ type config struct {
 	threshold int
 	pst       int // -1: derived from the mode
 	retries   int
-	resetNode canopen.NodeID // WithResetFence: 0 none
-	fenced    bool           // WithFenced
-	authorize Authorizer     // WithAuthorizer
-	events    func(Event)    // WithEvents
+	resetNode canopen.NodeID  // WithResetFence: 0 none
+	fenced    bool            // WithFenced
+	authorize Authorizer      // WithAuthorizer
+	events    func(Event)     // WithEvents
+	share     *sdoshare.State // the state of a node's successive servers; nil: the server's own
 }
 
 func defaultConfig() config {
@@ -236,3 +238,10 @@ type callConfig struct {
 
 // UseBlockMode overrides the client's block mode for one transfer.
 func UseBlockMode(m BlockMode) CallOption { return func(c *callConfig) { c.mode = m } }
+
+// The node package gives the servers it replaces at a reset one state.
+func init() {
+	sdoshare.SetOption(func(st *sdoshare.State) any {
+		return serverOption(func(c *config) { c.share = st })
+	})
+}

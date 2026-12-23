@@ -132,10 +132,12 @@
 //
 // The master's services run on the caller's goroutine, one at a time; a
 // service made of several (Configure, ConfigureNodeID, AssignAll,
-// InquireAddress) runs as a whole before a service of another goroutine.
+// InquireAddress) runs as a whole before a service of another goroutine,
+// those an [AssignHandler] calls included.
 // The slave runs one goroutine between Start and Close; its handlers run
 // on a goroutine of their own while it waits, one call at a time, and
-// must not block for long: no request is answered meanwhile. Close
+// must not block for long: no request is answered meanwhile (but the
+// handler of [WithDecisionHandler] is not waited for). Close
 // abandons a handler still running (SlaveStats.HandlerAbandoned) and
 // does not wait for it. A handler may call the slave's methods, and
 // Close. A handler that panics or calls runtime.Goexit is logged with its

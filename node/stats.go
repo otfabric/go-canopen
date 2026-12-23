@@ -36,8 +36,14 @@ type Stats struct {
 	OwnSYNCCoalesced uint64 `json:"ownSyncCoalesced"`
 	// EventsDropped counts events of the application's handlers dropped
 	// because the handler's queue was full, or discarded by Close
-	// ([WithEventQueue]).
+	// ([WithEventQueue]). The events of [WithNMTCommandHandler] are
+	// counted in CommandEventsDropped, those of the SDO, USDO and LSS
+	// servers' handlers in the servers' own counters.
 	EventsDropped uint64 `json:"eventsDropped"`
+	// CommandEventsDropped counts the events of [WithNMTCommandHandler]
+	// (the decisions about NMT commands) dropped because the handler's
+	// queue was full, or discarded by Close.
+	CommandEventsDropped uint64 `json:"commandEventsDropped"`
 	// HandlerAbandoned counts handlers of the application still running
 	// when Close stopped waiting for them.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
@@ -53,7 +59,7 @@ type Stats struct {
 	StoreResetSkipped uint64 `json:"storeResetSkipped"`
 
 	NMT               nmt.SlaveStats             `json:"nmt"`
-	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one)
+	SDO               sdo.ServerStats            `json:"sdo"` // since the last reset (the server is renewed, also after a refused one); HandlerAbandoned, Busy and EventsDropped since New
 	Heartbeat         nmt.HeartbeatProducerStats `json:"heartbeat"`
 	HeartbeatConsumer nmt.HeartbeatConsumerStats `json:"heartbeatConsumer"`
 	Guard             nmt.GuardStats             `json:"guard"`
@@ -124,6 +130,8 @@ func (n *Node) Stats() Stats {
 		s.USDO = n.usdoS.Stats()
 	}
 	qs := n.q.stats()
-	s.EventsDropped, s.HandlerAbandoned = qs.Dropped+qs.Discarded, qs.Abandoned
+	cs := n.q.cmd.Stats()
+	s.EventsDropped, s.HandlerAbandoned = qs.Dropped+qs.Discarded, qs.Abandoned+cs.Abandoned
+	s.CommandEventsDropped = cs.Dropped + cs.Discarded
 	return s
 }

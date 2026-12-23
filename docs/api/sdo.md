@@ -53,7 +53,7 @@ Segmented transfers carry no checksum: CiA 301 relies on the CAN CRC. A corrupte
 
 The client's timeout bounds the wait for each response; the server's bounds the pause between requests of a transfer, and aborts it with [canopen.AbortTimeout](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortTimeout). With [WithRetries](#func-withretries) the client repeats a transfer after its own timeout and after a server's timeout abort (the server times out first when a request was lost). The client keeps one subscription for its lifetime; it discards stale messages before each transfer and resubscribes after a failed one.
 
-A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)). The dictionary's hooks run on a goroutine of their own while the server waits: one that panics or calls runtime.Goexit aborts its transfer with canopen.AbortGeneral, and the server goes on; [Server.Close](#func-server-close) abandons one still running. An SDO request names no client: its COB-ID is all the server knows of the sender.
+A [Server](#type-server) asks the application about every transfer before it accesses the dictionary ([WithAuthorizer](#func-withauthorizer)) and reports the facts of every transfer ([WithEvents](#func-withevents)), on a goroutine of their own. The dictionary's hooks run on a goroutine of their own while the server waits: one that panics or calls runtime.Goexit aborts its transfer with canopen.AbortGeneral, and the server goes on; [Server.Close](#func-server-close) abandons one still running. An SDO request names no client: its COB-ID is all the server knows of the sender.
 
 ## Constants
 
@@ -382,6 +382,10 @@ type Event struct {
 	SubIndex uint8
 	Code     canopen.AbortCode
 	Err      error
+	// LostBefore is how many events were dropped since the event of the
+	// same class (events of ordinary uploads, all others) before this one
+	// ([WithEvents]).
+	LostBefore uint64
 }
 ```
 
@@ -399,7 +403,8 @@ EventKind is the kind of an [Event](#type-event).
 const (
 	// EventDecided: the Authorizer returned. Code is 0 when it allowed,
 	// else the abort code the server answers with; Err is what it
-	// returned (or [canopen.ErrDecisionFailed], [canopen.ErrLateDecision]).
+	// returned (or wraps [canopen.ErrDecisionFailed],
+	// [canopen.ErrLateDecision] or [canopen.ErrBusy]).
 	// The answer is not sent yet.
 	EventDecided EventKind = iota + 1
 	// EventAbortSent: the server handed an abort to the bus, which
@@ -545,8 +550,13 @@ CAN carries no sender: a frame carries only its COB-ID, which any node on the bu
 ```go
 type Server struct {
 
+	// the slots of the application's code, the events
+
 	// orders SetEnabled and a stop command (WithResetFence)
 	// the last SetEnabled(true), under enMu
+	// term is ended whenever the server is disabled: a transfer started
+	// before writes nothing and gets no answer after, also when the server
+	// was enabled again.
 
 	// Fence: requests received earlier (Unix ns) are ignored
 	// WithResetFence: a reset of the node was received
@@ -562,7 +572,7 @@ Server is an SDO server (CiA 301 7.2.4): it serves an object dictionary on one S
 
 Remote accesses go through [od.Dictionary.Read](https://pkg.go.dev/github.com/otfabric/go-canopen/od#Dictionary.Read) and [od.Dictionary.Write](https://pkg.go.dev/github.com/otfabric/go-canopen/od#Dictionary.Write), so access rights, limits and hooks apply, and a refusal reaches the client as the dictionary's abort code. Segmented and block downloads are buffered and written once, when complete.
 
-The hooks and watchers of the dictionary run on the server's goroutine: while one runs the server answers nothing. A hook may call the server's methods and [Server.Close](#func-server-close) (see there). A hook or watcher that does not return normally is logged with its stack ("callback did not return normally"), the transfer is aborted with [canopen.AbortGeneral](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortGeneral), and the server goes on.
+The server waits for a hook of the dictionary: while one runs it answers nothing. A hook that Close abandoned goes on: in package node, which replaces its server at a reset, at most four run at once, and an access that runs one more is refused with [canopen.AbortLocalControl](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortLocalControl) until one returned. A hook may call the server's methods and [Server.Close](#func-server-close) (see there). A hook or watcher that does not return normally is logged with its stack ("callback did not return normally"), the transfer is aborted with [canopen.AbortGeneral](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortGeneral), and the server goes on.
 
 #### func NewServer
 
@@ -586,7 +596,7 @@ COBIDs returns the COB-IDs the server uses: client to server (received) and serv
 func (s *Server) Close() error
 ```
 
-Close stops the server and waits for its goroutine. It is safe to call more than once and from several goroutines. A dictionary hook, event handler or Authorizer of the application the server is running is abandoned: it goes on on its own goroutine, the dictionary refuses its writes, and it is counted (ServerStats.HandlerAbandoned), so Close does not wait for it. Called from such a hook it does not wait for the server's goroutine.
+Close stops the server and waits for its goroutine. It is safe to call more than once and from several goroutines. A dictionary hook or a decision of the Authorizer the server is waiting for is abandoned: it goes on on its own goroutine, the dictionary refuses its writes, and it is counted (ServerStats.HandlerAbandoned), so Close does not wait for it. Called from such a hook it does not wait for the server's goroutine. Close waits at most one second for the queued events of [WithEvents](#func-withevents); called from their handler it does not wait.
 
 #### func (Server) Enabled
 
@@ -612,7 +622,7 @@ A server started fenced ([WithFenced](#func-withfenced)) subscribes here; a fail
 func (s *Server) SetEnabled(on bool)
 ```
 
-SetEnabled enables (the default) or disables the server. A disabled server ignores requests and drops a transfer in progress without an abort, as a node in the NMT state stopped does. With [WithResetFence](#func-withresetfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
+SetEnabled enables (the default) or disables the server. A disabled server ignores requests and drops a transfer in progress without an abort, as a node in the NMT state stopped does: once SetEnabled(false) returned, that transfer writes nothing, also when its decision or hook still runs (the hook is abandoned, ServerStats.HandlerAbandoned) or the server is enabled again, and the server sends nothing for it. With [WithResetFence](#func-withresetfence), a stop command received before SetEnabled(true) does not disable the server again, however late the server gets to it.
 
 #### func (Server) Start
 
@@ -654,13 +664,15 @@ a is supplemental: it runs after the checks CiA 301 and the dictionary make and 
 
 a runs on a goroutine of its own while the server's goroutine waits: meanwhile the server answers nothing and the channel's transfer is held. Its context ends at the server's timeout ([WithTimeout](#func-withtimeout)) and at [Server.Close](#func-server-close). A decision that allows after that refuses ([canopen.ErrLateDecision](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrLateDecision), answered with [canopen.AbortTimeout](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortTimeout)); one that panics or calls runtime.Goexit refuses ([canopen.ErrDecisionFailed](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrDecisionFailed), [canopen.AbortGeneral](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortGeneral)) and the server goes on. a may call [Server.Close](#func-server-close), which then does not wait for the server's goroutine; the transfer is refused.
 
+A decision still running at its deadline goes on on its goroutine (it is counted in ServerStats.HandlerAbandoned). While four such decisions run, a is not asked: a transfer that needs a decision is refused at once with [canopen.AbortLocalControl](https://pkg.go.dev/github.com/otfabric/go-canopen#AbortLocalControl) (the event's Err wraps [canopen.ErrBusy](https://pkg.go.dev/github.com/otfabric/go-canopen#ErrBusy)) and counted in ServerStats.Busy. a should therefore end with its context.
+
 #### func WithEvents
 
 ```go
 func WithEvents(h func(Event)) ServerOption
 ```
 
-WithEvents makes the server report its \[Event]s to h, synchronously on the server's goroutine (h runs on a goroutine of its own while the server waits, so it must return at once). Nothing is queued or dropped. A panic or runtime.Goexit in h is logged and changes nothing the server does; h gets a copy. [Server.Close](#func-server-close) does not wait for h: a call still running is abandoned and counted (ServerStats.HandlerAbandoned).
+WithEvents makes the server report its \[Event]s to h, in order, on a goroutine of its own: the server does not wait for h, and h cannot delay or change what the server does. At most 256 events wait for h; when the queue is full the oldest is dropped, counted (ServerStats.EventsDropped) and reported in the next event delivered (Event.LostBefore). The events of ordinary uploads (EventDecided that allowed, EventCompleted) wait in 256 places of their own and are counted apart (ServerStats.UploadEventsDropped): a client that polls the server displaces no refusal, abort or download. The order of all is kept. An event is a report of what happened: the transfer may have ended by the time h runs. A panic or runtime.Goexit in h is logged; h gets a copy. [Server.Close](#func-server-close) waits at most one second for h: a call still running then is abandoned and counted (ServerStats.HandlerAbandoned), and the events still queued are discarded and counted.
 
 #### func WithFenced
 
@@ -700,9 +712,22 @@ type ServerStats struct {
 	Reacks          uint64 `json:"reacks"`          // block acknowledgements repeated
 	Ignored         uint64 `json:"ignored"`         // messages ignored (out of sequence, stale, disabled)
 	SendErrors      uint64 `json:"sendErrors"`      // messages the bus failed to send
-	// HandlerAbandoned counts dictionary hooks and event handlers of the
-	// application Close abandoned.
+	// HandlerAbandoned counts the calls of the application's code the
+	// server stopped waiting for and left running: decisions of the
+	// Authorizer past their deadline, and decisions, dictionary hooks and
+	// event handlers at Close, and hooks running when the server was disabled.
 	HandlerAbandoned uint64 `json:"handlerAbandoned"`
+	// Busy counts transfers refused with [canopen.AbortLocalControl]
+	// because four decisions, or four dictionary hooks, the server had
+	// abandoned were still running.
+	Busy uint64 `json:"busy"`
+	// EventsDropped counts the events of [WithEvents] dropped because the
+	// handler's queue was full, or discarded by Close.
+	EventsDropped uint64 `json:"eventsDropped"`
+	// UploadEventsDropped counts, apart from EventsDropped, the events of
+	// ordinary uploads (allowed by the Authorizer, completed) dropped or
+	// discarded: they wait in 256 places of their own ([WithEvents]).
+	UploadEventsDropped uint64 `json:"uploadEventsDropped"`
 }
 ```
 

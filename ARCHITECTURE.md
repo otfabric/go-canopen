@@ -142,9 +142,22 @@ Every long-running service follows one pattern:
   PDO, EMCY and TIME clocks `DefaultClockTimeout`; the parameter store
   `node.WithStoreTimeouts` (an abandoned transaction is
   `ErrStoreUncertain`, and keeps the store's reservation until it
-  returns); a dictionary hook the service's `Close`. A call abandoned in
-  its slot (`callback.Slot`) is not made again until it returned; the
-  next calls are skipped and counted. That goroutine reports the service
+  returns); a dictionary hook the service's `Close`. An abandoned call
+  occupies its slot (`callback.Slot`) until it returned; when the slot is
+  full the next calls are not made, and counted. The slots of an SDO
+  server (four decisions, four hooks) and the queue of its events are
+  shared by the servers a node makes one after another
+  (`internal/sdoshare`). A USDO access keeps its place among
+  `WithMaxSessions` until its code returned, and ends with its transfer:
+  `callback.Fate` abandons it when the client aborts, reuses the session,
+  or the server is disabled, and the dictionary's commit checks that in
+  one step with the change (`callback.BeginCommit`). A server that is
+  disabled starts a new generation (`callback.Term` of the SDO server, the
+  USDO server's `gen`): transfers and requests of an earlier one have
+  ended, whether or not a message arrived meanwhile. The error a callback
+  returns, and the value it panics with, are the application's code too:
+  they are inspected and formatted on the callback's goroutine, and only
+  codes and text leave it. That goroutine reports the service
   goroutine's identifier (`goid.ActFor`), so that a `Close` from the
   callback still does not wait for itself. When the callback panics or
   calls `runtime.Goexit` it is stopped there and logged with its stack,

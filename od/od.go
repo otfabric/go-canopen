@@ -522,12 +522,12 @@ func (d *Dictionary) Write(index uint16, sub uint8, data []byte) error {
 			return err
 		}
 	}
-	if callback.IsAbandoned() {
-		// A service abandoned this access (it was closed, or its bound
-		// passed): the late write is not applied.
+	if !d.commit(v, data, true) {
+		// A service abandoned this access (it was closed, its bound
+		// passed, or the transfer it belongs to ended): the late write
+		// is not applied.
 		return canopen.ErrClosed
 	}
-	d.store(v, data)
 	return nil
 }
 
@@ -643,13 +643,27 @@ func (d *Dictionary) Set(index uint16, sub uint8, data []byte) error {
 	return nil
 }
 
-func (d *Dictionary) store(v *Variable, data []byte) {
+func (d *Dictionary) store(v *Variable, data []byte) { d.commit(v, data, false) }
+
+// commit stores the value and notifies the watchers. A remote write of an
+// abandoned call is refused (false): the check and the change are one step
+// for whoever abandons the call.
+func (d *Dictionary) commit(v *Variable, data []byte, remote bool) bool {
 	data = bytes.Clone(data)
 	if data == nil {
 		data = []byte{}
 	}
 	d.mu.Lock()
-	d.values[v] = data
+	if remote {
+		if !callback.BeginCommit() {
+			d.mu.Unlock()
+			return false
+		}
+		d.values[v] = data
+		callback.EndCommit()
+	} else {
+		d.values[v] = data
+	}
 	ws := make([]Watcher, 0, len(d.watchers))
 	app := false
 	keys := make([]int, 0, len(d.watchers))
@@ -671,6 +685,7 @@ func (d *Dictionary) store(v *Variable, data []byte) {
 	for _, w := range ws {
 		w(v, bytes.Clone(data))
 	}
+	return true
 }
 
 // GetValue returns the current value decoded ([canopen.Decode]).
