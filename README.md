@@ -19,6 +19,8 @@ boot-up, configuration manager and program download, EDS/DCF (CiA 306)
 files, a Go code generator, the CiA 402 drive profile and a frame
 dissector. No cgo.
 
+New to CANopen? Start with [PROTOCOL.md](PROTOCOL.md).
+
 It is layered on [go-canbus](https://github.com/otfabric/go-canbus)
 v0.7.0: every service runs on a `canbus.Bus`, so the same code runs on
 Linux SocketCAN, slcan USB adapters (any OS) and go-canbus's in-process
